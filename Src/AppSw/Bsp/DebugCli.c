@@ -190,7 +190,8 @@ static void prv_CmdHelp(void)
         "  nvlog recent [N]  Last N events\r\n"
         "  fusa        FUSA_SPI register dump\r\n"
         "  bist        POST/BIST status\r\n"
-        "  usbpd       USB PD port states ('usbpd reinit' to retry init)\r\n"
+        "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
+        "              'usbpd dump' for a raw read-only snapshot of each PD chip)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
         "  version     Firmware version\r\n"
@@ -466,6 +467,172 @@ static void prv_CmdVersion(void)
     Debug_Printf("  TC387 COM-HPC Controller v0.3\r\n");
 }
 
+static const char *prv_PortStateStr(UsbPd_PortState_t st)
+{
+    switch (st)
+    {
+        case USBPD_PORT_ATTACHED:  return "ATTACHED";
+        case USBPD_PORT_CONTRACT:  return "CONTRACT";
+        default:                   return "DETACHED";
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/*  usbpd dump: read-only raw snapshot of each PD controller                 */
+/* ------------------------------------------------------------------------ */
+
+/* Read one RESPONSE / PD_RESPONSE message (2-byte header plus optional
+ * payload) and print it raw, with its name. Reads only: the HPIv2 spec says
+ * the EC clears a message by writing INTR_REG, not by reading the slot. */
+static void prv_UsbPdDumpMessage(const char *label, uint8 devIdx,
+                                 uint16 respReg, uint16 dataReg)
+{
+    uint8 msg[2] = {0u, 0u};
+    uint8 payload[CYPD_EVENT_DATA_MAX];
+    uint8 n;
+    uint8 k;
+    Cypd_Status_t st;
+
+    st = Cypd_HpiRead(devIdx, respReg, msg, 2u);
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("  %s: I2C read error (%d)\r\n", label, (int)st);
+        return;
+    }
+
+    Debug_Printf("  %s: code 0x%02X %s (%s), len %u\r\n", label,
+                 (unsigned)msg[0], Cypd_EventName(msg[0]),
+                 ((msg[0] & HPI_RESP_IS_EVENT) != 0u) ? "event" : "command reply",
+                 (unsigned)msg[1]);
+
+    n = (msg[1] > CYPD_EVENT_DATA_MAX) ? CYPD_EVENT_DATA_MAX : msg[1];
+    if ((n > 0u) && (dataReg != 0u))
+    {
+        st = Cypd_HpiRead(devIdx, dataReg, payload, n);
+        if (st == CYPD_OK)
+        {
+            Debug_Print("    payload:");
+            for (k = 0u; k < n; k++)
+            {
+                Debug_Printf(" %02X", (unsigned)payload[k]);
+            }
+            Debug_Print("\r\n");
+        }
+    }
+}
+
+static void prv_UsbPdDumpDevice(uint8 devIdx)
+{
+    const Cypd_DevCfg_t *d = &CYPD_DEVICES[devIdx];
+    uint8   intr = 0u;
+    uint8   tc = 0u;
+    uint8   pd[4] = {0u, 0u, 0u, 0u};
+    uint8   vbus[2] = {0u, 0u};
+    uint32  pdWord;
+    uint16  vbusRaw;
+    Cypd_Status_t st;
+
+    Debug_Printf("[USBPD DUMP %s (0x%02X)]\r\n", d->name, (unsigned)d->i2cAddr);
+
+    Debug_Printf("  INT# pin P%u.%u      : %s   manager sees asserted: %s\r\n",
+                 (unsigned)d->intPin.portIdx, (unsigned)d->intPin.pinIdx,
+                 prv_ReadPin(&d->intPin) ? "high" : "low ",
+                 Cypd_IsIntAsserted(devIdx) ? "yes" : "no");
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_INTR_REG, &intr, 1u);
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("  INTR_REG 0x0006   : I2C read error (%d), stopping\r\n", (int)st);
+        return;
+    }
+    Debug_Printf("  INTR_REG 0x0006   : 0x%02X  dev=%u port0=%u port1=%u\r\n",
+                 (unsigned)intr,
+                 (unsigned)((intr & HPI_INTR_DEV) != 0u),
+                 (unsigned)((intr & HPI_INTR_PORT0) != 0u),
+                 (unsigned)((intr & HPI_INTR_PORT1) != 0u));
+
+    /* Only a set INTR_REG bit means the matching slot holds a message. */
+    if ((intr & HPI_INTR_DEV) != 0u)
+    {
+        prv_UsbPdDumpMessage("RESPONSE 0x007E   ", devIdx, HPI_REG_RESPONSE, 0u);
+    }
+    else
+    {
+        Debug_Print("  RESPONSE 0x007E   : no message (INTR dev bit clear)\r\n");
+    }
+
+    if ((intr & HPI_INTR_PORT0) != 0u)
+    {
+        prv_UsbPdDumpMessage("PD_RESPONSE 0x1400", devIdx,
+                             HPI_REG_PD_RESPONSE, HPI_REG_PD_RESPONSE_DATA);
+    }
+    else
+    {
+        Debug_Print("  PD_RESPONSE 0x1400: no message (INTR port0 bit clear)\r\n");
+    }
+
+    /* Port-0 status registers. */
+    st = Cypd_HpiRead(devIdx, HPI_REG_TYPE_C_STATUS, &tc, 1u);
+    if (st == CYPD_OK)
+    {
+        Debug_Printf("  TYPE_C_STATUS 0x100C: 0x%02X  connected=%u cc=%s type=%u\r\n",
+                     (unsigned)tc,
+                     (unsigned)((tc & HPI_TC_ATTACHED) != 0u),
+                     ((tc & HPI_TC_CC_POLARITY_CC2) != 0u) ? "CC2" : "CC1",
+                     (unsigned)((tc >> 2u) & 0x07u));
+    }
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_PD_STATUS, pd, 4u);
+    if (st == CYPD_OK)
+    {
+        pdWord = (uint32)pd[0] | ((uint32)pd[1] << 8u) |
+                 ((uint32)pd[2] << 16u) | ((uint32)pd[3] << 24u);
+        Debug_Printf("  PD_STATUS 0x1008  : 0x%08X  DFP=%u source=%u contract=%u EMCA=%u\r\n",
+                     (unsigned)pdWord,
+                     (unsigned)((pdWord & HPI_PD_DATA_ROLE_DFP) != 0u),
+                     (unsigned)((pdWord & HPI_PD_POWER_ROLE_SOURCE) != 0u),
+                     (unsigned)((pdWord & HPI_PD_CONTRACT_EXISTS) != 0u),
+                     (unsigned)((pdWord & HPI_PD_EMCA_PRESENT) != 0u));
+    }
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_BUS_VOLTAGE, vbus, 2u);
+    if (st == CYPD_OK)
+    {
+        vbusRaw = (uint16)(((uint16)vbus[1] << 8u) | (uint16)vbus[0]);
+        Debug_Printf("  BUS_VOLTAGE 0x100D: raw %u (x100 mV = %u mV)\r\n",
+                     (unsigned)vbusRaw, (unsigned)vbusRaw * 100u);
+    }
+
+    Debug_Printf("  manager state     : %s\r\n",
+                 prv_PortStateStr(UsbPdManager_GetPortState(devIdx)));
+}
+
+static void prv_CmdUsbPdDump(void)
+{
+    uint8 i;
+
+    Debug_Print("[USBPD DUMP] read-only: does not acknowledge or consume any message\r\n");
+
+    if ((CYPD_DEVICES[0].name != NULL_PTR) && (CYPD_DEVICES[1].name != NULL_PTR) &&
+        (CYPD_DEVICES[0].intPin.portIdx == CYPD_DEVICES[1].intPin.portIdx) &&
+        (CYPD_DEVICES[0].intPin.pinIdx  == CYPD_DEVICES[1].intPin.pinIdx))
+    {
+        Debug_Printf("  NOTE: %s and %s share one INT# pin (P%u.%u)\r\n",
+                     CYPD_DEVICES[0].name, CYPD_DEVICES[1].name,
+                     (unsigned)CYPD_DEVICES[0].intPin.portIdx,
+                     (unsigned)CYPD_DEVICES[0].intPin.pinIdx);
+    }
+
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        if (CYPD_DEVICES[i].name == NULL_PTR)
+        {
+            continue;   /* controller not configured on this topology */
+        }
+        prv_UsbPdDumpDevice(i);
+    }
+}
+
 static void prv_CmdUsbPd(const char *args)
 {
     uint8 i;
@@ -478,18 +645,16 @@ static void prv_CmdUsbPd(const char *args)
                      (unsigned)present, (unsigned)CYPD_DEVICE_COUNT);
         return;
     }
+    if (prv_StrEq(args, "dump"))
+    {
+        prv_CmdUsbPdDump();
+        return;
+    }
 
     for (i = 0u; i < 2u; i++)
     {
-        UsbPd_PortState_t st = UsbPdManager_GetPortState(i);
-        const char *stStr;
-        switch (st)
-        {
-            case USBPD_PORT_ATTACHED:  stStr = "ATTACHED"; break;
-            case USBPD_PORT_CONTRACT:  stStr = "CONTRACT"; break;
-            default:                   stStr = "DETACHED"; break;
-        }
-        Debug_Printf("  Port %u: %s\r\n", (unsigned)i, stStr);
+        Debug_Printf("  Port %u: %s\r\n", (unsigned)i,
+                     prv_PortStateStr(UsbPdManager_GetPortState(i)));
     }
 }
 
