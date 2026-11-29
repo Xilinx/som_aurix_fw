@@ -13,12 +13,26 @@
  * copies the required iLLD routines into CPU0 PSPR at init time,
  * following the pattern from [CODE-EX] Flash_Programming.c.
  *
- * PFlash on TC387 (10 MB variant):
- *   PF0 : 0xA0000000 – 0xA02FFFFF   3 MB  (Bank A standard)
- *   PF1 : 0xA0300000 – 0xA03FFFFF   1 MB  (Bank A standard)
- *   PF2 : 0xA0400000 – 0xA06FFFFF   3 MB  (Bank B alternate)
- *   PF3 : 0xA0700000 – 0xA07FFFFF   1 MB  (Bank B alternate)
- *   PF4 : 0xA0800000 – 0xA09FFFFF   2 MB  (not swappable)
+ * PFlash on TC387 (10 MB, physical non-cached addresses):
+ *   PF0 : 0xA0000000 – 0xA02FFFFF   3 MB
+ *   PF1 : 0xA0300000 – 0xA05FFFFF   3 MB
+ *   PF2 : 0xA0600000 – 0xA08FFFFF   3 MB
+ *   PF3 : 0xA0900000 – 0xA09FFFFF   1 MB
+ *
+ * A/B image map (SOTA swap window, 4 MB per bank):
+ *   Bank A : 0xA0000000 – 0xA03FFFFF   PF0 + low 1 MB of PF1
+ *   Bank B : 0xA0600000 – 0xA09FFFFF   PF2 + PF3
+ *   Unused : 0xA0400000 – 0xA05FFFFF   high 2 MB of PF1, not swapped
+ *
+ * The image is linked once, to the bank A window (Linker/tc387.ld).
+ * The swap hardware maps the active bank into that window, so the
+ * same binary runs from either bank.  The linker regions cap the
+ * image at 1280 KB (0x80000000 – 0x8013FFFF); the last 16 KB sector
+ * of each bank is kept for the flash self-test.
+ *
+ * Swap and boot state live outside PFlash:
+ *   UCB_SWAP ORIG/COPY : 0xAF402E00 / 0xAF403E00  (Swap.h)
+ *   SOTA metadata      : DFlash0 0xAF000000       (DFlash.h)
  *
  *   Sector size  : 16 KB  (16384 bytes)
  *   Page size    : 32 bytes (burst) or 256 bytes (page program)
@@ -56,7 +70,7 @@
 #define PFLASH_PF3_BASE             0xA0900000U
 #define PFLASH_END                  0xA0A00000U
 #define PFLASH_BANK_A_END           (PFLASH_BANK_A_BASE + PFLASH_BANK_A_SIZE)   /* 0xA0400000 */
-#define PFLASH_BANK_B_END           (PFLASH_BANK_B_BASE + PFLASH_BANK_B_SIZE)  
+#define PFLASH_BANK_B_END           (PFLASH_BANK_B_BASE + PFLASH_BANK_B_SIZE)   /* 0xA0A00000 */
 
 #define PFLASH_BANK_A_BASE          PFLASH_PF0_BASE
 #define PFLASH_BANK_A_SIZE          (4U * 1024U * 1024U)  /* 4 MB    */

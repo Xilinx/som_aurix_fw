@@ -286,6 +286,24 @@ PFlash A/B bank management with UART-based transfer protocol:
 - **Recovery mode:** RSTBTN# held at boot enters dedicated update loop without starting the Ryzen
 - **Python upload script:** `aurix_update.py` (pyserial) for pushing firmware from Ryzen or external PC
 
+**Memory map (FW-MGMT-05).** Physical non-cached addresses; the authoritative copies are the comments in `Linker/tc387.ld`, `PFlash.h`, `DFlash.h` and `Swap.h`.
+
+| Area | Address | Size | Use |
+|---|---|---|---|
+| PFlash bank A | 0xA0000000 – 0xA03FFFFF | 4 MB | PF0 + low 1 MB of PF1 |
+| PFlash, not swapped | 0xA0400000 – 0xA05FFFFF | 2 MB | High 2 MB of PF1, unused |
+| PFlash bank B | 0xA0600000 – 0xA09FFFFF | 4 MB | PF2 + PF3 |
+| DFlash0 SOTA metadata | 0xAF000000 | 4 KB | Pending flag, boot counter, image CRC, active bank |
+| DFlash0 NvLog | 0xAF001000 | 128 KB | 4 × 32 KB crash/event slots |
+| DFlash0 USB-C config | 0xAF021000 | 16 KB | Carrier USB-C topology |
+| DFlash0 reserved | 0xAF025000 | 108 KB | — |
+| UCB BMHD ORIG / COPY | 0xAF400000 / 0xAF401000 | — | Boot mode headers (linked) |
+| UCB_SWAP ORIG / COPY | 0xAF402E00 / 0xAF403E00 | 16 entries each | A/B swap markers (written by `Swap.c`) |
+
+- The image is linked once, to the bank A window. The swap hardware maps the active bank into that window, so the same binary runs from either bank; OTA writes it to the inactive bank's physical address. The linker has no bank B region on purpose.
+- **Program memory limit:** the linker regions allow 1280 KB of image (0x80000000 – 0x8013FFFF: 1088 KB shared, plus 64 KB per CPU1–CPU3 for trap/interrupt tables and start code). The 4 MB bank is the erase/write unit. `ASSERT`s in `tc387.ld` fail the build if a PFlash region leaves the 4 MB swap window.
+- The last 16 KB sector of each bank is kept for the flash self-test; `pferase` refuses the rest of both banks.
+
 **Validated end-to-end on SoM:** 696 chunks (178KB) transferred from Ubuntu on the Ryzen over ASCLIN4, CRC verified, committed, AURIX rebooted.
 
 ### 20. NV Event Logging (NvLog) (v0.2)
