@@ -26,7 +26,8 @@ typedef enum
 
 /**
  * @brief Initialise USB PD manager.
- *        Hard-resets both CYPD6129 devices and verifies HPI link.
+ *        Brings up both CYPD6129 devices (DEVICE_MODE check, HPI software
+ *        reset only if a device is in its bootloader) and runs HPI init.
  *        Call after I2cMaster_Init() and Port_Init().
  */
 void UsbPdManager_Init(void);

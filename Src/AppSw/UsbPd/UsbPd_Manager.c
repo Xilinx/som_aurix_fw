@@ -223,7 +223,8 @@ static Cypd_Status_t prv_ServiceDevice(uint8 devIdx, uint8 *pServiced)
 }
 
 /**
- * Attempt to bring one controller up via a hard reset, and on success mark it
+ * Attempt to bring one controller up (DEVICE_MODE check, HPI software reset
+ * only if it is in the bootloader; no GPIO reset), and on success mark it
  * present and prime its HPI/APU state. Clears the per-device fault counters so
  * a device recovered at runtime starts from a clean slate.
  * @return TRUE if the controller is present after the attempt.
