@@ -11,7 +11,8 @@
  *                                  Success/error response every write produces
  *   3. Interrupt service         : Cypd_ServiceInterrupts drains INTR_REG,
  *                                  decodes every queued event, acknowledges it
- *   4. Bring-up                  : Cypd_HardReset (pin + boot) and
+ *   4. Bring-up                  : Cypd_HardReset (DEVICE_MODE check, HPI
+ *                                  software reset if in bootloader) and
  *                                  Cypd_HpiInit (reset-complete, EVENT_MASK,
  *                                  EC-init-complete)
  *
@@ -126,8 +127,18 @@ Cypd_Status_t Cypd_ServiceInterrupts(uint8 devIdx, Cypd_Event_t *pEvents,
 /* ======================================================================== */
 
 /**
- * @brief Hard-reset a controller by toggling RESET_L, wait for it to boot
- *        and confirm it is running a valid firmware image.
+ * @brief Bring a controller to a known running state and confirm it is
+ *        running a valid firmware image (FW1 or FW2).
+ *
+ * The PD controllers on this board have no hardware reset line wired to the
+ * EC, so this function never drives a GPIO. It first reads DEVICE_MODE: a
+ * controller already running FW1/FW2 is accepted as is, with no reset. Only a
+ * controller stuck in the bootloader gets a software device reset through the
+ * HPI RESET register (0x0008, signature 'R', type 1), after which DEVICE_MODE
+ * is read again. The controller refuses a device reset while a PD contract is
+ * active, so this is a bring-up / recovery path only.
+ *
+ * The name is kept for existing callers; no hardware reset is performed.
  */
 Cypd_Status_t Cypd_HardReset(uint8 devIdx);
 

@@ -21,10 +21,15 @@
 #define CYPD_RESP_TIMEOUT_MS        20u
 /* Spec: INTR# may re-assert up to ~50 us after the EC clears INTR_REG. */
 #define CYPD_INTR_RECHECK_US        60u
-/* Minimum settle time after releasing RESET_L before the first I2C poll. */
+/* Settle time after an HPI software device reset before the first I2C poll. */
 #define CYPD_RESET_SETTLE_MS        5u
-/* Interval between boot-readiness polls (see prv_PulseResetAndReadMode). */
+/* Interval between boot-readiness polls (see prv_ReadModeWithRetry). */
 #define CYPD_BOOT_POLL_MS           2u
+
+/* HPI RESET register (0x0008, spec Table 21): byte[0] is the signature 'R',
+ * byte[1] bit0 selects 1 = device reset, 0 = I2C reset. */
+#define HPI_RESET_SIGNATURE         0x52u   /* 'R' */
+#define HPI_RESET_TYPE_DEVICE       0x01u
 
 static boolean s_devInitOk[CYPD_DEVICE_COUNT];
 
@@ -352,30 +357,52 @@ Cypd_Status_t Cypd_ReadDeviceMode(uint8 devIdx, uint16 *pMode)
 }
 
 /*
- * Toggle RESET_L and wait for the controller to finish booting, then return
- * the DEVICE_MODE it reports.
+ * Software device reset over HPI (RESET register 0x0008). On this board the
+ * PD controllers have no hardware reset line wired to the EC, so we cannot
+ * pulse a GPIO to reset them. (The pin the driver used to toggle is the
+ * COM-HPC PLTRST#, which resets the platform and the retimers, not the PD
+ * controller.) Writing the signature 'R' with type = device reset makes the
+ * controller reboot; it then raises a RESET_COMPLETE event and re-asserts
+ * INTR#. The chip rejects this with INVALID COMMAND (0x05) while a PD
+ * contract is active, so only use it for bring-up / recovery.
  *
- * We POLL for readiness instead of using one fixed delay. The reason is the
- * EC-Init-Complete deadline: the chip gives the EC at most 100 ms AFTER its
- * "Reset Complete" notification to send EC-Init-Complete, and it raises Reset
- * Complete only once it has booted. A fixed blind wait (reset-release + 100 ms)
- * pushes our EVENT_MASK / EC-Init-Complete writes to a point whose margin
- * inside that window depends on the unknown boot time. By polling DEVICE_MODE
- * and returning the instant the chip answers, the caller sends EC-Init-Complete
- * promptly after Reset Complete, with comfortable margin. CYPD_BOOT_DELAY_MS is
- * reused only as the upper bound on how long we wait before giving up.
+ * This is a raw write, not the write-with-response helper: the chip reboots
+ * instead of returning a Success response, so waiting for one would time out.
  */
-static Cypd_Status_t prv_PulseResetAndReadMode(uint8 devIdx, uint16 *pMode)
+static Cypd_Status_t prv_SendDeviceReset(uint8 devIdx)
 {
-    const Cypd_DevCfg_t *dev = &CYPD_DEVICES[devIdx];
+    uint8 payload[2] = { HPI_RESET_SIGNATURE, HPI_RESET_TYPE_DEVICE };
+    return (I2cMaster_WriteReg16_Bus(prv_Bus(devIdx), prv_Addr(devIdx),
+                                     HPI_REG_RESET, payload, 2u) == I2C_OK)
+           ? CYPD_OK : CYPD_ERR_I2C;
+}
+
+/*
+ * Return the DEVICE_MODE the controller reports, polling until it answers or
+ * we time out. At power-on the controller is already running, so bring-up
+ * does NOT need to reset it first — it only has to learn which image is live,
+ * and reads are side-effect free. Pass issueReset = TRUE to send a software
+ * device reset first; that path is used only to recover a controller stuck in
+ * the bootloader.
+ *
+ * We POLL for readiness instead of using one fixed delay because of the
+ * EC-Init-Complete deadline: the chip gives the EC at most 100 ms AFTER its
+ * RESET_COMPLETE notification to send EC-Init-Complete. By returning the
+ * instant the chip answers, the caller sends EC-Init-Complete promptly, with
+ * comfortable margin. CYPD_BOOT_DELAY_MS is the upper bound before giving up.
+ */
+static Cypd_Status_t prv_ReadModeWithRetry(uint8 devIdx, uint16 *pMode,
+                                           boolean issueReset)
+{
     uint32 tStart;
     Cypd_Status_t st;
 
-    IfxPort_setPinLow(AppPin_GetPort(dev->resetPin.portIdx), dev->resetPin.pinIdx);
-    Stm_DelayMs(CYPD_RESET_PULSE_MS);
-    IfxPort_setPinHigh(AppPin_GetPort(dev->resetPin.portIdx), dev->resetPin.pinIdx);
+    if (issueReset)
+    {
+        (void)prv_SendDeviceReset(devIdx);   /* best effort; chip reboots */
+        Stm_DelayMs(CYPD_RESET_SETTLE_MS);
+    }
 
-    Stm_DelayMs(CYPD_RESET_SETTLE_MS);
     tStart = Stm_GetTimeMs();
     do
     {
@@ -404,7 +431,9 @@ Cypd_Status_t Cypd_HardReset(uint8 devIdx)
     dev = &CYPD_DEVICES[devIdx];
     s_devInitOk[devIdx] = FALSE;
 
-    st = prv_PulseResetAndReadMode(devIdx, &mode);
+    /* 1. Read the running image. No reset first: the controller is already
+     *    running at power-on and has no hardware reset line on this board. */
+    st = prv_ReadModeWithRetry(devIdx, &mode, FALSE);
     if (st != CYPD_OK)
     {
         Debug_Printf("[CYPD %s] Reset: I2C error reading DEVICE_MODE\r\n",
@@ -422,22 +451,23 @@ Cypd_Status_t Cypd_HardReset(uint8 devIdx)
     img = Cypd_DecodeImage(mode);
     if ((img == CYPD_IMG_FW1) || (img == CYPD_IMG_FW2))
     {
-        Debug_Printf("[CYPD %s] Reset OK, running %s (MODE=0x%04X)\r\n",
+        Debug_Printf("[CYPD %s] Running %s (MODE=0x%04X)\r\n",
                      dev->name, Cypd_ImageName(img), mode);
         s_devInitOk[devIdx] = TRUE;
         return CYPD_OK;
     }
     if (img == CYPD_IMG_INVALID)
     {
-        Debug_Printf("[CYPD %s] Reset: invalid image (MODE=0x%04X)\r\n",
+        Debug_Printf("[CYPD %s] invalid image (MODE=0x%04X)\r\n",
                      dev->name, mode);
         return CYPD_ERR_BAD_IMAGE;
     }
 
-    /* Still in bootloader: one more reset attempt. */
-    Debug_Printf("[CYPD %s] Reset: device in bootloader - retrying\r\n",
+    /* 2. Still in bootloader: issue a software device reset to jump to the
+     *    FW image, then re-read the mode. */
+    Debug_Printf("[CYPD %s] in bootloader - issuing HPI device reset\r\n",
                  dev->name);
-    st = prv_PulseResetAndReadMode(devIdx, &mode);
+    st = prv_ReadModeWithRetry(devIdx, &mode, TRUE);
     if (st != CYPD_OK)
     {
         Debug_Printf("[CYPD %s] Reset: I2C error reading DEVICE_MODE\r\n",
@@ -449,12 +479,12 @@ Cypd_Status_t Cypd_HardReset(uint8 devIdx)
     img = Cypd_DecodeImage(mode);
     if ((img != CYPD_IMG_FW1) && (img != CYPD_IMG_FW2))
     {
-        Debug_Printf("[CYPD %s] Reset: still in boot mode after retry "
+        Debug_Printf("[CYPD %s] still in boot mode after reset "
                      "(MODE=0x%04X)\r\n", dev->name, mode);
         return CYPD_ERR_BOOT_MODE;
     }
 
-    Debug_Printf("[CYPD %s] Reset OK, running %s (MODE=0x%04X)\r\n",
+    Debug_Printf("[CYPD %s] Running %s (MODE=0x%04X)\r\n",
                  dev->name, Cypd_ImageName(img), mode);
     s_devInitOk[devIdx] = TRUE;
     return CYPD_OK;
