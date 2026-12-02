@@ -19,6 +19,10 @@
 #include "NvLog.h"
 #include "Stm_Timer.h"
 #include "Uart_Debug.h"
+#include "Eru_FaultIsr.h"
+#include "AppPin.h"
+#include "Platform_PinCfg.h"
+#include "IfxPort.h"
 #include <string.h>
 
 
@@ -33,6 +37,20 @@ static UsbPd_HpiState_t  s_hpiState[CYPD_DEVICE_COUNT];  /* v0.2: full HPI state
 static boolean            s_devPresent[CYPD_DEVICE_COUNT];
 static uint8              s_devRuntimeFails[CYPD_DEVICE_COUNT];
 static uint16             s_devSpuriousCount[CYPD_DEVICE_COUNT];
+
+/* ---- Phase 2: ERU interrupt path ------------------------------------- */
+/* s_intrFlag / s_intrStampUs / s_intrCount are written in ISR context by
+ * UsbPdManager_IntrNotify() and read (and cleared) on CPU3 in Run(). CPU3 is
+ * the only consumer, so no lock is needed beyond 'volatile'. */
+static volatile boolean   s_intrFlag    = FALSE;
+static volatile uint32    s_intrCount   = 0u;
+static volatile uint64    s_intrStampUs = 0u;
+static uint32             s_lastLatencyUs = 0u;
+static uint32             s_maxLatencyUs  = 0u;
+static uint8              s_busyHold    = 0u;      /* fast-cadence countdown */
+static boolean            s_apuReady    = FALSE;   /* P15.5 high: APU out of reset */
+static boolean            s_apuReadyPrev = FALSE;
+static boolean            s_apuIntPrev   = FALSE;  /* P10.8 last level */
 
 /* ================================================================== */
 /*  Private helpers                                                   */
@@ -69,6 +87,70 @@ static void prv_RefreshHpiState(uint8 devIdx)
         /* Pack into AMD APU register format */
         UsbPd_ApuProxy_Pack(devIdx, &hpiState, NULL_PTR);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Phase 2: ERU interrupt path                                        */
+/* ------------------------------------------------------------------ */
+
+void UsbPdManager_IntrNotify(void)
+{
+    /* ISR context — flag only, no I2C. Timestamp first so the latency
+     * measured on CPU3 counts from this edge. */
+    s_intrStampUs = Stm_GetTimeMicros();
+    s_intrCount++;
+    s_intrFlag = TRUE;
+}
+
+static boolean prv_PinHigh(const AppPin_t *p)
+{
+    return (boolean)IfxPort_getPinState(AppPin_GetPort(p->portIdx), p->pinIdx);
+}
+
+/* Read-and-clear the ERU flag and record the edge-to-service latency.
+ * CPU3 is the sole consumer; a new edge arriving after the clear simply
+ * re-sets the flag and is serviced on the next pass. */
+static boolean prv_ConsumeIntr(void)
+{
+    uint64 stamp;
+    uint32 lat;
+
+    if (!s_intrFlag)
+    {
+        return FALSE;
+    }
+    stamp = s_intrStampUs;
+    s_intrFlag = FALSE;
+
+    lat = (uint32)(Stm_GetTimeMicros() - stamp);
+    s_lastLatencyUs = lat;
+    if (lat > s_maxLatencyUs)
+    {
+        s_maxLatencyUs = lat;
+    }
+    return TRUE;
+}
+
+/* Track the two APU-side signals that share OGU3. In Phase 2 they are only
+ * decoded and traced; the APU command path that consumes P10.8 and the
+ * request replay gated on P15.5 are built in later phases. */
+static void prv_UpdateApuSignals(void)
+{
+    boolean rst    = prv_PinHigh(&PIN_APU_RESET_IN_L);  /* high = out of reset */
+    boolean apuInt = prv_PinHigh(&PIN_USBC_PD_INT);     /* high = cmd complete */
+
+    s_apuReady = rst;
+    if (rst && !s_apuReadyPrev)
+    {
+        Debug_Print("[USBPD] APU ready (P15.5 high)\r\n");
+    }
+    s_apuReadyPrev = rst;
+
+    if (apuInt && !s_apuIntPrev)
+    {
+        Debug_Print("[USBPD] APU cmd-complete edge (P10.8)\r\n");
+    }
+    s_apuIntPrev = apuInt;
 }
 
 /* Most events we can read in one service call before the loop re-checks. */
@@ -274,6 +356,11 @@ void UsbPdManager_Init(void)
     UsbPd_Hpd_Init();
     UsbPd_ApuProxy_Init();
 
+    /* Phase 2: receive the PD INTR#/APU edges from the ERU (flag only).
+     * The ERU channels and OGU3 are configured by Eru_FaultIsr_Init() and
+     * the SCUERU3 vector is enabled on CPU3 by Eru_PdAlertIsr_Attach(). */
+    Eru_RegisterCallback(ERU_CB_PD_ALERT, UsbPdManager_IntrNotify);
+
     uint8 i;
 
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
@@ -314,6 +401,15 @@ void UsbPdManager_Run(void)
     static uint32 s_lastRefresh = 0u;
     static uint32 s_lastReinit = 0u;
     uint8 i;
+    boolean intr;
+    boolean activity = FALSE;
+    uint32  pollIv;
+    boolean due;
+
+    /* Phase 2: consume the ERU edge (if any) and update the APU-side
+     * signals before deciding whether to service the HPI this pass. */
+    intr = prv_ConsumeIntr();
+    prv_UpdateApuSignals();
 
     /* Recovery: periodically retry any controller that is not present, so a
      * device that comes up late or a transient I2C error no longer disables
@@ -329,8 +425,14 @@ void UsbPdManager_Run(void)
         }
     }
 
-    if (!Stm_IsElapsedMs(&s_lastPoll, USBPD_MGR_POLL_INTERVAL_MS))
+    /* Adaptive service gate: service immediately on an ERU edge, otherwise at
+     * the fast 5 ms cadence while busy or the idle 50 ms cadence when quiet.
+     * Stm_IsElapsedMs() resets its timestamp when it reports elapsed. */
+    pollIv = (s_busyHold > 0u) ? USBPD_BUSY_POLL_MS : USBPD_IDLE_POLL_MS;
+    due = Stm_IsElapsedMs(&s_lastPoll, pollIv);
+    if (!intr && !due)
     {
+        UsbPd_Hpd_Run();
         return;
     }
 
@@ -379,11 +481,24 @@ void UsbPdManager_Run(void)
             }
 
             s_devSpuriousCount[i] = 0u;
+            activity = TRUE;    /* an event was handled: keep the fast cadence */
         }
         else
         {
             s_devSpuriousCount[i] = 0u;
         }
+    }
+
+    /* Hold the fast (5 ms) cadence for a few services after any activity, so
+     * a plug/unplug burst is drained promptly, then decay to the 50 ms idle
+     * cadence. A still-asserted edge flag also keeps us busy. */
+    if (activity || s_intrFlag)
+    {
+        s_busyHold = USBPD_BUSY_HOLD_TICKS;
+    }
+    else if (s_busyHold > 0u)
+    {
+        s_busyHold--;
     }
 
     /* v0.2: periodic HPI state refresh (even without events, for APU proxy) */
@@ -462,6 +577,31 @@ uint32 UsbPdManager_GetFaultFlags(void)
     return f;
 }
 
+boolean UsbPdManager_IntrPending(void)
+{
+    return s_intrFlag;
+}
+
+boolean UsbPdManager_IsBusy(void)
+{
+    return (boolean)(s_busyHold > 0u);
+}
+
+void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
+{
+    if (out == NULL_PTR)
+    {
+        return;
+    }
+    out->edgeCount     = s_intrCount;
+    out->lastLatencyUs = s_lastLatencyUs;
+    out->maxLatencyUs  = s_maxLatencyUs;
+    out->flagPending   = s_intrFlag;
+    out->busy          = (boolean)(s_busyHold > 0u);
+    out->apuReady      = s_apuReady;
+    out->apuIntLevel   = s_apuIntPrev;
+}
+
 #else /* USBPD_FEATURE_ENABLE == 0 */
 
 void UsbPdManager_Init(void)
@@ -480,5 +620,13 @@ UsbPd_PortState_t UsbPdManager_GetPortState(uint8 portIdx)
 uint32 UsbPdManager_GetPortStatusWord(uint8 portIdx) { (void)portIdx; return 0u; }
 
 uint32 UsbPdManager_GetFaultFlags(void) { return 0u; }
+
+void    UsbPdManager_IntrNotify(void) { }
+boolean UsbPdManager_IntrPending(void) { return FALSE; }
+boolean UsbPdManager_IsBusy(void) { return FALSE; }
+void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
+{
+    if (out != NULL_PTR) { memset(out, 0, sizeof(*out)); }
+}
 
 #endif

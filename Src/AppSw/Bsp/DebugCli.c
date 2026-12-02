@@ -191,7 +191,8 @@ static void prv_CmdHelp(void)
         "  fusa        FUSA_SPI register dump\r\n"
         "  bist        POST/BIST status\r\n"
         "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
-        "              'usbpd dump' for a raw read-only snapshot of each PD chip)\r\n"
+        "              'usbpd dump' for a raw read-only snapshot of each PD chip,\r\n"
+        "              'usbpd int' for the ERU interrupt-path stats)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
         "  version     Firmware version\r\n"
@@ -648,6 +649,24 @@ static void prv_CmdUsbPd(const char *args)
     if (prv_StrEq(args, "dump"))
     {
         prv_CmdUsbPdDump();
+        return;
+    }
+    if (prv_StrEq(args, "int"))
+    {
+        UsbPd_IntrStats_t s;
+        UsbPdManager_GetIntrStats(&s);
+        Debug_Print("[USBPD INT] ERU interrupt path (Phase 2)\r\n");
+        Debug_Printf("  PD ERU edges       : %u\r\n", (unsigned)s.edgeCount);
+        Debug_Printf("  last INTR latency  : %u us\r\n", (unsigned)s.lastLatencyUs);
+        Debug_Printf("  max  INTR latency  : %u us\r\n", (unsigned)s.maxLatencyUs);
+        Debug_Printf("  edge flag pending  : %s\r\n", s.flagPending ? "yes" : "no");
+        Debug_Printf("  fast cadence (busy): %s\r\n",
+                     s.busy ? "yes (5 ms)" : "no (50 ms)");
+        Debug_Printf("  P10.7 PD ALERT#    : %s\r\n",
+                     prv_ReadPin(&PIN_USBC_PD_ALERT_L) ? "high (idle)"
+                                                       : "low (asserted)");
+        Debug_Printf("  P10.8 USBC_PD_INT  : %s\r\n", s.apuIntLevel ? "high" : "low");
+        Debug_Printf("  P15.5 APU ready    : %s\r\n", s.apuReady ? "yes" : "no");
         return;
     }
 

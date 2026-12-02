@@ -25,9 +25,19 @@
 #include "UsbPd_ApuProxy.h"
 #include "UsbPd_Cfg.h"
 #include "I2c_Slave.h"
+#include "Eru_FaultIsr.h"
 
-#ifndef USBPD_LOOP_PERIOD_MS
-#define USBPD_LOOP_PERIOD_MS    50u
+/* Phase 2: adaptive loop cadence. Idle at 50 ms, drop to 5 ms while a
+ * transaction is open, and wake within one 1 ms tick when the ERU flags a
+ * PD INTR#/APU edge. */
+#ifndef USBPD_IDLE_PERIOD_MS
+#define USBPD_IDLE_PERIOD_MS    50u
+#endif
+#ifndef USBPD_BUSY_PERIOD_MS
+#define USBPD_BUSY_PERIOD_MS     5u
+#endif
+#ifndef USBPD_WAKE_TICK_MS
+#define USBPD_WAKE_TICK_MS       1u
 #endif
 
 void core3_main(void)
@@ -47,7 +57,11 @@ void core3_main(void)
      * the shared bus would collide with the APU. The 0x54 emulator remains
      * available on demand via the 'i2cslave' CLI command. */
     UsbPdManager_Init();
-    Debug_Print("[CPU3] Init: UsbPd OK\r\n");
+    /* Phase 2: install the PD INTR#/APU ERU vector on CPU3 and enable its
+     * service request. Done after the manager registered its callback so the
+     * first edge has a handler. */
+    Eru_PdAlertIsr_Attach();
+    Debug_Print("[CPU3] Init: UsbPd OK (ERU interrupt armed)\r\n");
 #else
     Debug_Print("[CPU3] UsbPd skipped\r\n");
 #endif
@@ -58,8 +72,6 @@ void core3_main(void)
 
     for (;;)
     {
-        uint32 loopStartMs = Stm_GetTimeMs();
-
 #if !defined(TARGET_EVAL_BOARD) && (USBPD_FEATURE_ENABLE == 1u)
         UsbPd_Hpd_Run();
         /* ON is CPU1's sequencer state, published into LMU before APML.
@@ -68,14 +80,26 @@ void core3_main(void)
         {
             UsbPdManager_Run();
         }
-#endif
 
+        /* Adaptive wait: 50 ms when idle, 5 ms while a transaction is open,
+         * but break out at once (within one 1 ms tick) when the ERU has
+         * flagged a PD INTR#/APU edge, so servicing latency is sub-loop. */
         {
-            uint32 elapsed = Stm_GetTimeMs() - loopStartMs;
-            if (elapsed < USBPD_LOOP_PERIOD_MS)
+            uint32 period = UsbPdManager_IsBusy() ? USBPD_BUSY_PERIOD_MS
+                                                  : USBPD_IDLE_PERIOD_MS;
+            uint32 waited = 0u;
+            while (waited < period)
             {
-                Stm_DelayMs(USBPD_LOOP_PERIOD_MS - elapsed);
+                if (UsbPdManager_IntrPending())
+                {
+                    break;
+                }
+                Stm_DelayMs(USBPD_WAKE_TICK_MS);
+                waited += USBPD_WAKE_TICK_MS;
             }
         }
+#else
+        Stm_DelayMs(USBPD_IDLE_PERIOD_MS);
+#endif
     }
 }
