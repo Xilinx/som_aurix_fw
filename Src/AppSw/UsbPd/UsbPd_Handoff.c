@@ -187,6 +187,152 @@ static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
 }
 
 /* ================================================================== */
+/*  Rich diagnostic capture (read-only)                               */
+/* ================================================================== */
+
+/*
+ * Decode the 5-byte Type-1 payload the PD places at 0x1038. It uses the same
+ * AMD 40-bit per-port bitmap documented in UsbPd_ApuProxy.h (the format the
+ * EC forwards to the APU), so we can print named fields, not just hex.
+ *
+ * NOTE: the exact field map for the PD->EC direction is pending confirmation
+ * with the PD firmware owner. The raw bytes are always printed first so the
+ * decode below is a provisional convenience, not the source of truth.
+ */
+static void prv_DecodePayload(uint8 devIdx, const uint8 *p)
+{
+    const char *name = CYPD_DEVICES[devIdx].name;
+    uint64 w = (uint64)p[0]
+             | ((uint64)p[1] << 8)
+             | ((uint64)p[2] << 16)
+             | ((uint64)p[3] << 24)
+             | ((uint64)p[4] << 32);
+
+    Debug_Printf("[HOF %s]   decode: Index=%u Mode=0x%X Orient=%s TypeC=%u "
+                 "Role=%s\r\n",
+                 name,
+                 (unsigned)(w & 0xFFu),           /* bits 7:0  Index        */
+                 (unsigned)((w >> 8) & 0xFu),      /* bits 11:8 Mode         */
+                 ((w >> 12) & 1u) ? "CC2" : "CC1", /* bit 12    Orientation  */
+                 (unsigned)((w >> 32) & 1u),       /* bit 32    TypeC        */
+                 ((w >> 15) & 1u) ? "source" : "sink"); /* bit 15 Port_Role  */
+    Debug_Printf("[HOF %s]   decode: USB4=%u TBT3=%u DataReset=%u "
+                 "RetimedActive=%u ActiveCable=%u CableVer=0x%02X\r\n",
+                 name,
+                 (unsigned)((w >> 16) & 1u),       /* bit 16    USB4         */
+                 (unsigned)((w >> 17) & 1u),       /* bit 17    TBT3         */
+                 (unsigned)((w >> 14) & 1u),       /* bit 14    Data_Reset   */
+                 (unsigned)((w >> 19) & 1u),       /* bit 19    Retimed      */
+                 (unsigned)((w >> 23) & 1u),       /* bit 23    Active_Cable */
+                 (unsigned)((w >> 24) & 0xFFu));   /* bits 31:24 Cable_ver   */
+}
+
+void UsbPd_Handoff_Capture(uint8 devIdx)
+{
+    const char *name;
+    uint8 ur[USBPD_HOF_PAYLOAD_LEN + 1u];   /* [0..4]=payload, [5]=busy */
+    uint8 tcs = 0u;
+    uint8 pd[4] = { 0u, 0u, 0u, 0u };
+    uint8 alt = 0u;
+    uint8 vbus = 0u;
+    Cypd_Status_t st;
+
+    if (devIdx >= CYPD_DEVICE_COUNT)
+    {
+        return;
+    }
+    name = CYPD_DEVICES[devIdx].name;
+
+    Debug_Printf("[HOF %s] ---- live capture (read-only) ----\r\n", name);
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, ur, sizeof(ur));
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s]   USER_REGS 0x1038 read FAILED (err=%d)\r\n",
+                     name, (int)st);
+    }
+    else
+    {
+        Debug_Printf("[HOF %s]   USER_REGS 0x1038: payload=%02X %02X %02X %02X "
+                     "%02X  busy(0x103D)=%u\r\n", name,
+                     ur[0], ur[1], ur[2], ur[3], ur[4],
+                     (unsigned)ur[USBPD_HOF_PAYLOAD_LEN]);
+        prv_DecodePayload(devIdx, ur);
+    }
+
+    /* Correlated status registers (best-effort; ignore individual errors). */
+    (void)Cypd_HpiRead(devIdx, HPI_REG_TYPE_C_STATUS, &tcs, 1u);
+    (void)Cypd_HpiRead(devIdx, HPI_REG_PD_STATUS, pd, 4u);
+    (void)Cypd_HpiRead(devIdx, HPI_REG_ALT_MODE_STATUS, &alt, 1u);
+    (void)Cypd_HpiRead(devIdx, HPI_REG_BUS_VOLTAGE, &vbus, 1u);
+
+    {
+        uint32 pd32 = (uint32)pd[0] | ((uint32)pd[1] << 8)
+                    | ((uint32)pd[2] << 16) | ((uint32)pd[3] << 24);
+        Debug_Printf("[HOF %s]   TYPE_C 0x100C=0x%02X attached=%u cc=%s type=%u\r\n",
+                     name, (unsigned)tcs,
+                     (unsigned)((tcs & HPI_TC_ATTACHED) ? 1u : 0u),
+                     (tcs & HPI_TC_CC_POLARITY_CC2) ? "CC2" : "CC1",
+                     (unsigned)((tcs >> 2) & 0x3u));
+        Debug_Printf("[HOF %s]   PD_STATUS 0x1008=0x%08X DFP=%u source=%u\r\n",
+                     name, (unsigned)pd32,
+                     (unsigned)((pd32 & HPI_PD_DATA_ROLE_DFP) ? 1u : 0u),
+                     (unsigned)((pd32 & HPI_PD_POWER_ROLE_SOURCE) ? 1u : 0u));
+        Debug_Printf("[HOF %s]   ALT_MODE 0x102B=0x%02X  VBUS 0x100D=%u (x100 mV)\r\n",
+                     name, (unsigned)alt, (unsigned)vbus);
+    }
+
+    Debug_Printf("[HOF %s]   state=%s  APU-ready(P15.5)=%s  stub=%s/%u ms  "
+                 "req=%u done=%u to=%u\r\n", name,
+                 prv_StateName(s_hof[devIdx].state),
+                 UsbPdManager_IsApuReady() ? "yes" : "no",
+                 (s_apuMode == USBPD_APU_STUB_COMPLETE) ? "complete" : "timeout",
+                 (unsigned)s_apuDelayMs,
+                 (unsigned)s_hof[devIdx].requests,
+                 (unsigned)s_hof[devIdx].completions,
+                 (unsigned)s_hof[devIdx].timeouts);
+}
+
+void UsbPd_Handoff_RunLive(uint8 devIdx)
+{
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
+    Cypd_Status_t st;
+    const char *name;
+
+    if (devIdx >= CYPD_DEVICE_COUNT)
+    {
+        return;
+    }
+    name = CYPD_DEVICES[devIdx].name;
+
+    /* 1. Always dump the full context first. */
+    UsbPd_Handoff_Capture(devIdx);
+
+    /* 2. Re-read payload + busy and act on the REAL bytes. */
+    st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf, sizeof(buf));
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s] live: USER_REGS read FAILED (err=%d)\r\n",
+                     name, (int)st);
+        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
+                       ((uint32)devIdx << 8u) | 0x32u);
+        return;
+    }
+
+    if (buf[USBPD_HOF_PAYLOAD_LEN] != 1u)
+    {
+        Debug_Printf("[HOF %s] live: busy=%u -> no real pending request; "
+                     "nothing dispatched (payload captured above)\r\n",
+                     name, (unsigned)buf[USBPD_HOF_PAYLOAD_LEN]);
+        return;
+    }
+
+    Debug_Printf("[HOF %s] live: busy=1 -> running the REAL payload through the "
+                 "state machine (APU stubbed, real busy-clear)\r\n", name);
+    prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE);
+}
+
+/* ================================================================== */
 /*  Public API                                                        */
 /* ================================================================== */
 
@@ -207,6 +353,9 @@ void UsbPd_Handoff_OnRequest(uint8 devIdx)
     {
         return;
     }
+
+    /* Dump the full raw + decoded context on every real 0xE0. */
+    UsbPd_Handoff_Capture(devIdx);
 
     /* Read the 5-byte payload + busy from PORT_USER_REGS in one burst. */
     st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf, sizeof(buf));
@@ -236,6 +385,10 @@ void UsbPd_Handoff_OnTimeout(uint8 devIdx)
     {
         return;
     }
+
+    /* Dump the full raw + decoded context on every real 0xC0. */
+    UsbPd_Handoff_Capture(devIdx);
+
     if ((s_hof[devIdx].state == USBPD_HOF_PENDING) ||
         (s_hof[devIdx].state == USBPD_HOF_APU_BUSY))
     {
@@ -352,6 +505,8 @@ void UsbPd_Handoff_OnTimeout(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_Run(void) { }
 boolean UsbPd_Handoff_IsActive(void) { return FALSE; }
 void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5) { (void)devIdx; (void)payload5; }
+void UsbPd_Handoff_Capture(uint8 devIdx) { (void)devIdx; }
+void UsbPd_Handoff_RunLive(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs) { (void)mode; (void)delayMs; }
 void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out) { (void)devIdx; (void)out; }
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void) { return USBPD_APU_STUB_COMPLETE; }

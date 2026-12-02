@@ -95,6 +95,27 @@ boolean UsbPd_Handoff_IsActive(void);
  */
 void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5);
 
+/**
+ * @brief Read-only diagnostic snapshot of one controller's hand-off context:
+ *        the raw 5-byte payload + busy from 0x1038/0x103D (decoded against the
+ *        AMD 40-bit Type-1 bitmap), plus TYPE_C/PD/ALT_MODE/VBUS for
+ *        correlation and the current state-machine + stub settings. Does NOT
+ *        start a request and writes nothing to the PD. Safe any time.
+ */
+void UsbPd_Handoff_Capture(uint8 devIdx);
+
+/**
+ * @brief Run the REAL PD payload through the state machine on demand.
+ *
+ * Captures the context (see UsbPd_Handoff_Capture), then reads the actual
+ * payload + busy from 0x1038/0x103D. If busy == 1 it starts a real request
+ * (APU stubbed, but the busy-clear I2C write to the PD is real, exactly as a
+ * real 0xE0 would behave). If busy == 0 it reports "no pending request" and
+ * dispatches nothing. Unlike UsbPd_Handoff_InjectRequest this uses the bytes
+ * the PD actually placed in its registers, not a canned payload.
+ */
+void UsbPd_Handoff_RunLive(uint8 devIdx);
+
 /** @brief Configure the APU stub outcome and delay (ms). */
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs);
 

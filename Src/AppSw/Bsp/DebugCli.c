@@ -193,7 +193,9 @@ static void prv_CmdHelp(void)
         "  bist        POST/BIST status\r\n"
         "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
         "              'usbpd dump' snapshot, 'usbpd int' ERU stats,\r\n"
-        "              'usbpd e0 [port]' inject a 0xE0 hand-off,\r\n"
+        "              'usbpd e0 [port]' inject a canned 0xE0 hand-off,\r\n"
+        "              'usbpd e0 live [port]' run the real PD payload,\r\n"
+        "              'usbpd capture [port]' read-only hand-off snapshot,\r\n"
         "              'usbpd apu complete|timeout [ms]' set the APU stub,\r\n"
         "              'usbpd handoff' Phase 3 hand-off status)\r\n"
         "  temp        APU temperature\r\n"
@@ -673,22 +675,55 @@ static void prv_CmdUsbPd(const char *args)
         return;
     }
     {
-        /* usbpd e0 [port] : inject a 0xE0 hand-off with a canned payload. */
+        /* usbpd e0 [port]        : inject a 0xE0 with a canned payload (logic test)
+         * usbpd e0 live [port]   : run the REAL PD payload through the machine   */
         const char *p = prv_StartsWith(args, "e0");
         if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
         {
             uint8 port = 0u;
-            uint8 payload[USBPD_HOF_PAYLOAD_LEN];
+            const char *liveRest;
+            boolean live = FALSE;
+            p = prv_SkipSpaces(p);
+            liveRest = prv_StartsWith(p, "live");
+            if ((liveRest != NULL_PTR) && ((*liveRest == ' ') || (*liveRest == '\0')))
+            {
+                live = TRUE;
+                p = prv_SkipSpaces(liveRest);
+            }
+            if (*p != '\0') { port = (uint8)prv_Atoi(p); }
+            if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+
+            if (live)
+            {
+                Debug_Printf("  usbpd e0 live: reading real payload on port %u\r\n",
+                             (unsigned)port);
+                UsbPd_Handoff_RunLive(port);
+            }
+            else
+            {
+                uint8 payload[USBPD_HOF_PAYLOAD_LEN];
+                payload[0] = port;      /* Index   */
+                payload[1] = 0x01u;     /* Mode = DP (example) */
+                payload[2] = 0x00u;
+                payload[3] = 0x00u;
+                payload[4] = 0x00u;
+                Debug_Printf("  usbpd e0: injecting canned 0xE0 on port %u\r\n",
+                             (unsigned)port);
+                UsbPd_Handoff_InjectRequest(port, payload);
+            }
+            return;
+        }
+    }
+    {
+        /* usbpd capture [port] : read-only rich snapshot of the hand-off context. */
+        const char *p = prv_StartsWith(args, "capture");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            uint8 port = 0u;
             p = prv_SkipSpaces(p);
             if (*p != '\0') { port = (uint8)prv_Atoi(p); }
             if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
-            payload[0] = port;      /* Index   */
-            payload[1] = 0x01u;     /* Mode = DP (example) */
-            payload[2] = 0x00u;
-            payload[3] = 0x00u;
-            payload[4] = 0x00u;
-            Debug_Printf("  usbpd e0: injecting 0xE0 on port %u\r\n", (unsigned)port);
-            UsbPd_Handoff_InjectRequest(port, payload);
+            UsbPd_Handoff_Capture(port);
             return;
         }
     }

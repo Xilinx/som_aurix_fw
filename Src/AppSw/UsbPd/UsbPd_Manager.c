@@ -259,14 +259,16 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
         /* AMD embedded event 0xE0: APU alt-mode request. Phase 3 drives the
          * PD-to-EC hand-off state machine (payload read + APU stub + busy). */
         case HPI_EVT_AMD_APU_REQUEST:
-            Debug_Printf("[USBPD %s] AMD 0xE0 APU request\r\n", name);
+            Debug_Printf("[USBPD %s] AMD 0xE0 APU request (event dataLen=%u)\r\n",
+                         name, (unsigned)ev->dataLen);
             UsbPd_Handoff_OnRequest(devIdx);
             break;
 
         /* AMD embedded event 0xC0: the PD's WAIT_EC timer expired. Phase 3
          * runs the recovery path and clears busy. */
         case HPI_EVT_AMD_APU_TIMEOUT:
-            Debug_Printf("[USBPD %s] AMD 0xC0 APU-wait timeout\r\n", name);
+            Debug_Printf("[USBPD %s] AMD 0xC0 APU-wait timeout (event dataLen=%u)\r\n",
+                         name, (unsigned)ev->dataLen);
             UsbPd_Handoff_OnTimeout(devIdx);
             break;
 
