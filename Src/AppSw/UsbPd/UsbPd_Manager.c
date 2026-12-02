@@ -15,6 +15,7 @@
 #include "UsbPd_Hpi.h"
 #include "UsbPd_ApuProxy.h"
 #include "UsbPd_Hpd.h"
+#include "UsbPd_Handoff.h"
 #include "I2c_Slave.h"
 #include "NvLog.h"
 #include "Stm_Timer.h"
@@ -255,15 +256,25 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
                          name, Cypd_EventName(ev->code), ev->code);
             break;
 
-        /* AMD embedded events: decoded and logged in Phase 1. The handshake
-         * reactions arrive in later phases (0xE0 -> Phase 3, 0xC0 -> Phase 5,
-         * 0xE1-0xE3 -> Phase 6). */
+        /* AMD embedded event 0xE0: APU alt-mode request. Phase 3 drives the
+         * PD-to-EC hand-off state machine (payload read + APU stub + busy). */
         case HPI_EVT_AMD_APU_REQUEST:
+            Debug_Printf("[USBPD %s] AMD 0xE0 APU request\r\n", name);
+            UsbPd_Handoff_OnRequest(devIdx);
+            break;
+
+        /* AMD embedded event 0xC0: the PD's WAIT_EC timer expired. Phase 3
+         * runs the recovery path and clears busy. */
         case HPI_EVT_AMD_APU_TIMEOUT:
+            Debug_Printf("[USBPD %s] AMD 0xC0 APU-wait timeout\r\n", name);
+            UsbPd_Handoff_OnTimeout(devIdx);
+            break;
+
+        /* HPD events stay decode-only until Phase 6. */
         case HPI_EVT_AMD_HPD_LOW_HIGH:
         case HPI_EVT_AMD_HPD_HIGH_LOW:
         case HPI_EVT_AMD_HPD_IRQ:
-            Debug_Printf("[USBPD %s] AMD event %s (0x%02X), %u data byte(s)\r\n",
+            Debug_Printf("[USBPD %s] AMD HPD event %s (0x%02X), %u data byte(s)\r\n",
                          name, Cypd_EventName(ev->code), ev->code,
                          (unsigned)ev->dataLen);
             break;
@@ -360,6 +371,9 @@ void UsbPdManager_Init(void)
      * The ERU channels and OGU3 are configured by Eru_FaultIsr_Init() and
      * the SCUERU3 vector is enabled on CPU3 by Eru_PdAlertIsr_Attach(). */
     Eru_RegisterCallback(ERU_CB_PD_ALERT, UsbPdManager_IntrNotify);
+
+    /* Phase 3: the 0xE0 PD-to-EC hand-off state machine (APU stubbed). */
+    UsbPd_Handoff_Init();
 
     uint8 i;
 
@@ -489,10 +503,14 @@ void UsbPdManager_Run(void)
         }
     }
 
+    /* Phase 3: advance the hand-off state machine + APU-stub timers. */
+    UsbPd_Handoff_Run();
+
     /* Hold the fast (5 ms) cadence for a few services after any activity, so
      * a plug/unplug burst is drained promptly, then decay to the 50 ms idle
-     * cadence. A still-asserted edge flag also keeps us busy. */
-    if (activity || s_intrFlag)
+     * cadence. A still-asserted edge flag, or an open hand-off request, also
+     * keeps us busy (a hand-off cannot run at the 50 ms idle rate). */
+    if (activity || s_intrFlag || UsbPd_Handoff_IsActive())
     {
         s_busyHold = USBPD_BUSY_HOLD_TICKS;
     }
@@ -587,6 +605,11 @@ boolean UsbPdManager_IsBusy(void)
     return (boolean)(s_busyHold > 0u);
 }
 
+boolean UsbPdManager_IsApuReady(void)
+{
+    return s_apuReady;
+}
+
 void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out == NULL_PTR)
@@ -624,6 +647,7 @@ uint32 UsbPdManager_GetFaultFlags(void) { return 0u; }
 void    UsbPdManager_IntrNotify(void) { }
 boolean UsbPdManager_IntrPending(void) { return FALSE; }
 boolean UsbPdManager_IsBusy(void) { return FALSE; }
+boolean UsbPdManager_IsApuReady(void) { return FALSE; }
 void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out != NULL_PTR) { memset(out, 0, sizeof(*out)); }

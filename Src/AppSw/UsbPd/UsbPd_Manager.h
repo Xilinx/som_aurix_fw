@@ -108,6 +108,12 @@ boolean UsbPdManager_IntrPending(void);
  */
 boolean UsbPdManager_IsBusy(void);
 
+/**
+ * @brief TRUE while the APU is out of reset (P15.5 high), tracked from the
+ *        ERU edges in Phase 2. The Phase 3 hand-off gates APU dispatch on it.
+ */
+boolean UsbPdManager_IsApuReady(void);
+
 /** Diagnostics snapshot for the 'usbpd int' CLI command. */
 typedef struct
 {

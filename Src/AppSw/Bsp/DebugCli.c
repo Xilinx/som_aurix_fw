@@ -21,6 +21,7 @@
 #include "SelfTest.h"
 #include "SysMonitor.h"
 #include "UsbPd_Manager.h"
+#include "UsbPd_Handoff.h"
 #include "Platform_PinCfg.h"
 #include "FwUpdate.h"
 #include "I2c_Master.h"
@@ -191,8 +192,10 @@ static void prv_CmdHelp(void)
         "  fusa        FUSA_SPI register dump\r\n"
         "  bist        POST/BIST status\r\n"
         "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
-        "              'usbpd dump' for a raw read-only snapshot of each PD chip,\r\n"
-        "              'usbpd int' for the ERU interrupt-path stats)\r\n"
+        "              'usbpd dump' snapshot, 'usbpd int' ERU stats,\r\n"
+        "              'usbpd e0 [port]' inject a 0xE0 hand-off,\r\n"
+        "              'usbpd apu complete|timeout [ms]' set the APU stub,\r\n"
+        "              'usbpd handoff' Phase 3 hand-off status)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
         "  version     Firmware version\r\n"
@@ -667,6 +670,79 @@ static void prv_CmdUsbPd(const char *args)
                                                        : "low (asserted)");
         Debug_Printf("  P10.8 USBC_PD_INT  : %s\r\n", s.apuIntLevel ? "high" : "low");
         Debug_Printf("  P15.5 APU ready    : %s\r\n", s.apuReady ? "yes" : "no");
+        return;
+    }
+    {
+        /* usbpd e0 [port] : inject a 0xE0 hand-off with a canned payload. */
+        const char *p = prv_StartsWith(args, "e0");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            uint8 port = 0u;
+            uint8 payload[USBPD_HOF_PAYLOAD_LEN];
+            p = prv_SkipSpaces(p);
+            if (*p != '\0') { port = (uint8)prv_Atoi(p); }
+            if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+            payload[0] = port;      /* Index   */
+            payload[1] = 0x01u;     /* Mode = DP (example) */
+            payload[2] = 0x00u;
+            payload[3] = 0x00u;
+            payload[4] = 0x00u;
+            Debug_Printf("  usbpd e0: injecting 0xE0 on port %u\r\n", (unsigned)port);
+            UsbPd_Handoff_InjectRequest(port, payload);
+            return;
+        }
+    }
+    {
+        /* usbpd apu complete|timeout [ms] : configure the APU stub. */
+        const char *p = prv_StartsWith(args, "apu");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            const char *q;
+            UsbPd_ApuStubMode_t mode;
+            p = prv_SkipSpaces(p);
+            if ((q = prv_StartsWith(p, "complete")) != NULL_PTR)
+            {
+                mode = USBPD_APU_STUB_COMPLETE;
+            }
+            else if ((q = prv_StartsWith(p, "timeout")) != NULL_PTR)
+            {
+                mode = USBPD_APU_STUB_TIMEOUT;
+            }
+            else
+            {
+                Debug_Print("  usage: usbpd apu complete|timeout [ms]\r\n");
+                return;
+            }
+            q = prv_SkipSpaces(q);
+            {
+                uint32 ms = (*q != '\0') ? prv_Atoi(q)
+                                         : UsbPd_Handoff_GetApuDelayMs();
+                UsbPd_Handoff_SetApuStub(mode, ms);
+            }
+            return;
+        }
+    }
+    if (prv_StrEq(args, "handoff"))
+    {
+        Debug_Printf("[USBPD HANDOFF] APU stub: mode=%s delay=%u ms\r\n",
+                     (UsbPd_Handoff_GetApuMode() == USBPD_APU_STUB_COMPLETE)
+                         ? "complete" : "timeout",
+                     (unsigned)UsbPd_Handoff_GetApuDelayMs());
+        for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+        {
+            UsbPd_HofStatus_t hs;
+            static const char *nm[] = { "IDLE", "PENDING", "APU_BUSY",
+                                        "RECOVERING", "DONE" };
+            UsbPd_Handoff_GetStatus(i, &hs);
+            Debug_Printf("  Port %u: %-10s req=%u done=%u to=%u busy=%u "
+                         "payload=%02X %02X %02X %02X %02X (%u ms)\r\n",
+                         (unsigned)i,
+                         (hs.state <= USBPD_HOF_DONE) ? nm[hs.state] : "?",
+                         (unsigned)hs.requests, (unsigned)hs.completions,
+                         (unsigned)hs.timeouts, (unsigned)hs.busy,
+                         hs.payload[0], hs.payload[1], hs.payload[2],
+                         hs.payload[3], hs.payload[4], (unsigned)hs.elapsedMs);
+        }
         return;
     }
 
