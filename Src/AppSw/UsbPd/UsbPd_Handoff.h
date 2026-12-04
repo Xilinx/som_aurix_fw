@@ -116,6 +116,21 @@ void UsbPd_Handoff_Capture(uint8 devIdx);
  */
 void UsbPd_Handoff_RunLive(uint8 devIdx);
 
+/**
+ * @brief Re-read payload + Busy for one port and reconcile the EC view with
+ *        the PD. Call after an event the EC may have missed or mis-read (I2C
+ *        timeout / bus reinit / 0xC0 / APU reset / S-state exit). If Busy==1
+ *        with no active request, the outstanding request is serviced.
+ */
+void UsbPd_Handoff_Reconcile(uint8 devIdx);
+
+/**
+ * @brief Startup reconcile (C6): for every port, clear a stale Busy left over
+ *        from before this EC boot by servicing the outstanding request. Call
+ *        once from the manager init after the PD devices are brought up.
+ */
+void UsbPd_Handoff_StartupReconcile(void);
+
 /** @brief Configure the APU stub outcome and delay (ms). */
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs);
 

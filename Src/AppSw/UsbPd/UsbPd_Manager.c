@@ -51,6 +51,11 @@ static uint32             s_maxLatencyUs  = 0u;
 static uint8              s_busyHold    = 0u;      /* fast-cadence countdown */
 static boolean            s_apuReady    = FALSE;   /* P15.5 high: APU out of reset */
 static boolean            s_apuReadyPrev = FALSE;
+/* Crossbar-Ready half of the readiness gate (USB_PD_Status[5]). The real
+ * read-back from the APU is wired in Phase 4 with the APU I2C layer; until
+ * then this defaults TRUE ("assume ready") so the existing real-0xE0 path is
+ * unchanged, and can be forced from the CLI for gate testing. */
+static boolean            s_crossbarReady = TRUE;
 static boolean            s_apuIntPrev   = FALSE;  /* P10.8 last level */
 
 /* ================================================================== */
@@ -390,6 +395,12 @@ void UsbPdManager_Init(void)
 
         (void)prv_BringUpDevice(i);
     }
+
+    /* If a PD controller already has Busy=1 at EC startup, the outstanding
+     * request is stale (it predates this EC boot). Service it so the APU is
+     * returned to a known state and Busy is cleared - covers an EC crash +
+     * restart while a hand-off was in flight. */
+    UsbPd_Handoff_StartupReconcile();
 }
 
 uint8 UsbPdManager_Reinit(void)
@@ -612,6 +623,26 @@ boolean UsbPdManager_IsApuReady(void)
     return s_apuReady;
 }
 
+boolean UsbPdManager_IsApuCrossbarReady(void)
+{
+    return s_crossbarReady;
+}
+
+/* Full readiness gate before any APU write/retry: the APU must be out of
+ * reset (P15.5) AND its crossbar must be ready (USB_PD_Status[5]). The EC
+ * previously gated on P15.5 alone. */
+boolean UsbPdManager_IsApuReadyForWrite(void)
+{
+    return (boolean)(s_apuReady && s_crossbarReady);
+}
+
+void UsbPdManager_SetCrossbarReady(boolean ready)
+{
+    s_crossbarReady = ready;
+    Debug_Printf("[USBPD] crossbar-ready forced to %u (USB_PD_Status[5])\r\n",
+                 (unsigned)ready);
+}
+
 void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out == NULL_PTR)
@@ -650,6 +681,9 @@ void    UsbPdManager_IntrNotify(void) { }
 boolean UsbPdManager_IntrPending(void) { return FALSE; }
 boolean UsbPdManager_IsBusy(void) { return FALSE; }
 boolean UsbPdManager_IsApuReady(void) { return FALSE; }
+boolean UsbPdManager_IsApuCrossbarReady(void) { return FALSE; }
+boolean UsbPdManager_IsApuReadyForWrite(void) { return FALSE; }
+void    UsbPdManager_SetCrossbarReady(boolean ready) { (void)ready; }
 void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out != NULL_PTR) { memset(out, 0, sizeof(*out)); }

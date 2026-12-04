@@ -197,6 +197,8 @@ static void prv_CmdHelp(void)
         "              'usbpd e0 live [port]' run the real PD payload,\r\n"
         "              'usbpd capture [port]' read-only hand-off snapshot,\r\n"
         "              'usbpd apu complete|timeout [ms]' set the APU stub,\r\n"
+        "              'usbpd crossbar [0|1]' show/force the readiness gate,\r\n"
+        "              'usbpd reconcile [port]' re-read Busy and service it,\r\n"
         "              'usbpd handoff' Phase 3 hand-off status)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
@@ -757,12 +759,54 @@ static void prv_CmdUsbPd(const char *args)
             return;
         }
     }
+    {
+        /* usbpd crossbar [0|1] : force the crossbar-ready half of the gate
+         * (C8). With no arg, just print the current readiness. */
+        const char *p = prv_StartsWith(args, "crossbar");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            p = prv_SkipSpaces(p);
+            if (*p != '\0')
+            {
+                UsbPdManager_SetCrossbarReady((boolean)(prv_Atoi(p) != 0));
+            }
+            Debug_Printf("  readiness gate: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
+                         (unsigned)UsbPdManager_IsApuReady(),
+                         (unsigned)UsbPdManager_IsApuCrossbarReady(),
+                         (unsigned)UsbPdManager_IsApuReadyForWrite());
+            return;
+        }
+    }
+    {
+        /* usbpd reconcile [port] : re-read Busy+payload and service any stale
+         * outstanding request (C1/C6 manual trigger). */
+        const char *p = prv_StartsWith(args, "reconcile");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            p = prv_SkipSpaces(p);
+            if (*p != '\0')
+            {
+                uint8 port = (uint8)prv_Atoi(p);
+                if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+                UsbPd_Handoff_Reconcile(port);
+            }
+            else
+            {
+                UsbPd_Handoff_StartupReconcile();
+            }
+            return;
+        }
+    }
     if (prv_StrEq(args, "handoff"))
     {
         Debug_Printf("[USBPD HANDOFF] APU stub: mode=%s delay=%u ms\r\n",
                      (UsbPd_Handoff_GetApuMode() == USBPD_APU_STUB_COMPLETE)
                          ? "complete" : "timeout",
                      (unsigned)UsbPd_Handoff_GetApuDelayMs());
+        Debug_Printf("  readiness gate: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
+                     (unsigned)UsbPdManager_IsApuReady(),
+                     (unsigned)UsbPdManager_IsApuCrossbarReady(),
+                     (unsigned)UsbPdManager_IsApuReadyForWrite());
         for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
         {
             UsbPd_HofStatus_t hs;
@@ -889,9 +933,55 @@ static void prv_CmdI2cScan(const char *args)
 
 static void prv_CmdI2cStat(void)
 {
+    uint8 b;
     Debug_Printf("[I2C] BUSSTAT bus0=%u bus1=%u\r\n",
                  (unsigned)I2cMaster_GetRawBusStatus(0u),
                  (unsigned)I2cMaster_GetRawBusStatus(1u));
+    for (b = 0u; b < 2u; b++)
+    {
+        uint32 to = 0u, longest = 0u, xfers = 0u, cfg = 0u;
+        I2cMaster_GetStats(b, &to, &longest, &xfers, &cfg);
+        Debug_Printf("  bus%u (%s): timeouts=%u longestWait=%u ms xfers=%u "
+                     "xferTimeout=%u ms\r\n",
+                     (unsigned)b, (b == 0u) ? "CYPD/HPI" : "APML",
+                     (unsigned)to, (unsigned)longest, (unsigned)xfers,
+                     (unsigned)cfg);
+    }
+    Debug_Print("  ('i2ctmo <bus> <ms>' to adjust, 'i2cstat clear' via reset)\r\n");
+}
+
+/* usbpd/i2c: adjust a bus transfer timeout or clear its counters (C4).
+ *   i2ctmo <bus> <ms>   set per-transfer timeout (bus 0=CYPD/HPI, 1=APML)
+ *   i2ctmo <bus> clear  reset that bus's counters                        */
+static void prv_CmdI2cTmo(const char *args)
+{
+    const char *a = prv_SkipSpaces(args);
+    uint8 bus;
+    if (*a == '\0')
+    {
+        Debug_Print("  usage: i2ctmo <bus 0|1> <ms | clear>\r\n");
+        return;
+    }
+    bus = (uint8)prv_Atoi(a);
+    if (bus > 1u) { Debug_Print("  bus must be 0 or 1\r\n"); return; }
+    while ((*a != ' ') && (*a != '\0')) { a++; }
+    a = prv_SkipSpaces(a);
+    if (prv_StartsWith(a, "clear") != NULL_PTR)
+    {
+        I2cMaster_ResetStats(bus);
+        Debug_Printf("  bus%u counters cleared\r\n", (unsigned)bus);
+    }
+    else if (*a != '\0')
+    {
+        uint32 ms = (uint32)prv_Atoi(a);
+        I2cMaster_SetXferTimeoutMs(bus, ms);
+        Debug_Printf("  bus%u xferTimeout set\r\n", (unsigned)bus);
+    }
+    else
+    {
+        Debug_Print("  usage: i2ctmo <bus 0|1> <ms | clear>\r\n");
+    }
+    prv_CmdI2cStat();
 }
 
 /* In DebugCli.c: */
@@ -2162,6 +2252,8 @@ static void prv_Dispatch(const char *cmd)
 
     else if (prv_StrEq(cmd, "i2cstat"))
         prv_CmdI2cStat();
+    else if (prv_StrEq(cmd, "i2ctmo"))
+        prv_CmdI2cTmo(args);
     else if (((args = prv_StartsWith(cmd, "i2creset")) != NULL_PTR) && ((*args == ' ') || (*args == '\0')))
         prv_CmdI2cReset(args);
     else if (((args = prv_StartsWith(cmd, "sysmon")) != NULL_PTR) && ((*args == ' ') || (*args == '\0')))

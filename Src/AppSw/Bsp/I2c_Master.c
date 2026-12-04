@@ -34,6 +34,42 @@ static IfxI2c_I2c_Device s_apmlDevHandle; /* I2C1 — APML (P11.14/P11.13) */
 
 static uint32 s_lastTimeoutLogMs = 0u;
 
+/* Per-bus configurable transfer timeout + diagnostic counters (C4). Index
+ * 0 = I2C0 (CYPD/HPI), 1 = I2C1 (APML). These replace the single throttled
+ * log line as the way to see bus health from the CLI. */
+typedef struct
+{
+    uint32 xferTimeoutMs;   /* per-transfer wait bound (defaults set in Init) */
+    uint32 timeouts;        /* bounded-wait timeouts                          */
+    uint32 longestWaitMs;   /* longest single RIS/TX_END wait observed        */
+    uint32 transfers;       /* master transactions started                    */
+} I2c_BusStats_t;
+
+static I2c_BusStats_t s_stats[2] =
+{
+    { I2C_XFER_TIMEOUT_MS, 0u, 0u, 0u },
+    { I2C_XFER_TIMEOUT_MS, 0u, 0u, 0u }
+};
+
+static uint8 prv_BusIdxFromMod(const Ifx_I2C *i2c)
+{
+    return (i2c == &MODULE_I2C0) ? 0u : 1u;
+}
+
+static uint32 prv_XferTimeoutMs(uint8 busIdx)
+{
+    uint32 to = s_stats[busIdx & 1u].xferTimeoutMs;
+    return (to == 0u) ? I2C_XFER_TIMEOUT_MS : to;
+}
+
+static void prv_NoteWait(uint8 busIdx, uint32 waitedMs)
+{
+    if (waitedMs > s_stats[busIdx & 1u].longestWaitMs)
+    {
+        s_stats[busIdx & 1u].longestWaitMs = waitedMs;
+    }
+}
+
 static boolean prv_BusIsBusy(uint8 busIdx)
 {
     Ifx_I2C *mod;
@@ -164,6 +200,41 @@ uint32 I2cMaster_GetRawBusStatus(uint8 busIdx)
     return (uint32)IfxI2c_getBusStatus(mod);
 }
 
+void I2cMaster_SetXferTimeoutMs(uint8 busIdx, uint32 ms)
+{
+    if (busIdx > 1u)
+    {
+        return;
+    }
+    if (ms < 1u)      { ms = 1u; }
+    if (ms > 1000u)   { ms = 1000u; }
+    s_stats[busIdx].xferTimeoutMs = ms;
+}
+
+void I2cMaster_GetStats(uint8 busIdx, uint32 *timeouts, uint32 *longestWaitMs,
+                        uint32 *transfers, uint32 *xferTimeoutMs)
+{
+    if (busIdx > 1u)
+    {
+        return;
+    }
+    if (timeouts      != NULL_PTR) { *timeouts      = s_stats[busIdx].timeouts; }
+    if (longestWaitMs != NULL_PTR) { *longestWaitMs = s_stats[busIdx].longestWaitMs; }
+    if (transfers     != NULL_PTR) { *transfers     = s_stats[busIdx].transfers; }
+    if (xferTimeoutMs != NULL_PTR) { *xferTimeoutMs = prv_XferTimeoutMs(busIdx); }
+}
+
+void I2cMaster_ResetStats(uint8 busIdx)
+{
+    if (busIdx > 1u)
+    {
+        return;
+    }
+    s_stats[busIdx].timeouts      = 0u;
+    s_stats[busIdx].longestWaitMs = 0u;
+    s_stats[busIdx].transfers     = 0u;
+}
+
 /* Initialise device handle for a given 7-bit address. */
 static void prv_SetDevice(uint8 addr7bit, boolean repeatedStart)
 {
@@ -176,28 +247,38 @@ static void prv_SetDevice(uint8 addr7bit, boolean repeatedStart)
 
 static boolean prv_WaitRis(Ifx_I2C *i2c)
 {
+    uint8  bus   = prv_BusIdxFromMod(i2c);
     uint32 start = Stm_GetTimeMs();
+    uint32 to    = prv_XferTimeoutMs(bus);
     while (i2c->RIS.U == 0u)
     {
-        if ((Stm_GetTimeMs() - start) >= I2C_XFER_TIMEOUT_MS)
+        uint32 waited = Stm_GetTimeMs() - start;
+        if (waited >= to)
         {
+            prv_NoteWait(bus, waited);
             return FALSE;
         }
     }
+    prv_NoteWait(bus, Stm_GetTimeMs() - start);
     return TRUE;
 }
 
 static boolean prv_WaitTxEnd(Ifx_I2C *i2c)
 {
+    uint8  bus   = prv_BusIdxFromMod(i2c);
     uint32 start = Stm_GetTimeMs();
+    uint32 to    = prv_XferTimeoutMs(bus);
     while (IfxI2c_getProtocolInterruptSourceStatus(
                i2c, IfxI2c_ProtocolInterruptSource_transmissionEnd) == FALSE)
     {
-        if ((Stm_GetTimeMs() - start) >= I2C_XFER_TIMEOUT_MS)
+        uint32 waited = Stm_GetTimeMs() - start;
+        if (waited >= to)
         {
+            prv_NoteWait(bus, waited);
             return FALSE;
         }
     }
+    prv_NoteWait(bus, Stm_GetTimeMs() - start);
     return TRUE;
 }
 
@@ -228,6 +309,7 @@ static void prv_PrepareMasterXfer(IfxI2c_I2c_Device *dev)
 static void prv_LockBusForMaster(uint8 busIdx, IfxI2c_I2c_Device *dev)
 {
     /* CYPD master and the 0x54 slave share MODULE_I2C0. */
+    s_stats[busIdx & 1u].transfers++;
     if (busIdx == 0u)
     {
         I2cSlave_Suspend();
@@ -245,6 +327,7 @@ static void prv_UnlockBus(uint8 busIdx)
 
 static I2c_Status_t prv_Timeout(uint8 busIdx)
 {
+    s_stats[busIdx & 1u].timeouts++;
     prv_LogTimeout(busIdx);
     I2cMaster_AbortBus(busIdx);
     return I2C_ERR_TIMEOUT;

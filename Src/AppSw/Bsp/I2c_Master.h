@@ -100,4 +100,25 @@ void I2cMaster_OnEnterS0(void);
 
 uint32 I2cMaster_GetRawBusStatus(uint8 busIdx);
 
+/**
+ * @brief Set the per-transfer wait timeout for one bus at run time.
+ *        0 = I2C0 (CYPD/HPI), 1 = I2C1 (APML). Default is
+ *        I2C_XFER_TIMEOUT_MS. Raising bus 0 (e.g. to ~200 ms) tolerates PD
+ *        clock-stretching during heavy activity. Clamped to [1, 1000] ms.
+ */
+void I2cMaster_SetXferTimeoutMs(uint8 busIdx, uint32 ms);
+
+/**
+ * @brief Read the per-bus diagnostic counters (any out pointer may be NULL).
+ * @param timeouts       total bounded-wait timeouts on this bus
+ * @param longestWaitMs  longest single RIS/TX_END wait observed (ms)
+ * @param transfers      total master transactions started on this bus
+ * @param xferTimeoutMs  the current per-transfer timeout for this bus
+ */
+void I2cMaster_GetStats(uint8 busIdx, uint32 *timeouts, uint32 *longestWaitMs,
+                        uint32 *transfers, uint32 *xferTimeoutMs);
+
+/** @brief Clear the per-bus diagnostic counters (keeps the timeout setting). */
+void I2cMaster_ResetStats(uint8 busIdx);
+
 #endif /* I2C_MASTER_H */

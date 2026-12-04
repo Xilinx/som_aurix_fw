@@ -114,6 +114,22 @@ boolean UsbPdManager_IsBusy(void);
  */
 boolean UsbPdManager_IsApuReady(void);
 
+/**
+ * @brief TRUE when the APU crossbar reports ready (USB_PD_Status[5]).
+ *        Phase 4 populates this from the real APU read-back; until then it
+ *        defaults TRUE and can be forced from the CLI.
+ */
+boolean UsbPdManager_IsApuCrossbarReady(void);
+
+/**
+ * @brief Full readiness gate before any APU write/retry: P15.5 (out of
+ *        reset) AND crossbar-ready (USB_PD_Status[5]).
+ */
+boolean UsbPdManager_IsApuReadyForWrite(void);
+
+/** @brief Force the crossbar-ready flag (gate testing). */
+void UsbPdManager_SetCrossbarReady(boolean ready);
+
 /** Diagnostics snapshot for the 'usbpd int' CLI command. */
 typedef struct
 {

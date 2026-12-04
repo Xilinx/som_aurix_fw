@@ -81,6 +81,16 @@ static void prv_ClearBusy(uint8 devIdx)
         return;
     }
 
+    /* Anomaly path (C1): the request was serviced even though Busy read 0,
+     * so the PD never set Busy for it. We must not write a Busy we do not
+     * own - the payload was still applied, that is all that was needed. */
+    if (s_hof[devIdx].busy == 0u)
+    {
+        Debug_Printf("[HOF %s] busy was 0 at request (anomaly) - payload applied, "
+                     "0x103D left untouched\r\n", name);
+        return;
+    }
+
     st = Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u);
     if (st != CYPD_OK)
     {
@@ -137,14 +147,17 @@ static void prv_TryDispatch(uint8 devIdx)
         return;
     }
 
-    /* Real requests wait for the APU to be out of reset (P15.5 high, tracked
-     * by Phase 2). Injected/test requests bypass the gate. */
-    ready = s_hof[devIdx].testBypass || UsbPdManager_IsApuReady();
+    /* Readiness gate (C8): a real request waits until the APU is out of reset
+     * (P15.5 high) AND its crossbar reports ready (USB_PD_Status[5]).
+     * Injected/test requests bypass the gate. */
+    ready = s_hof[devIdx].testBypass || UsbPdManager_IsApuReadyForWrite();
     if (!ready)
     {
         if (!s_hof[devIdx].heldNoted)
         {
-            Debug_Printf("[HOF %s] PENDING held: APU not ready (P15.5 low)\r\n", name);
+            Debug_Printf("[HOF %s] PENDING held: APU not ready (P15.5=%u crossbar=%u)\r\n",
+                         name, (unsigned)UsbPdManager_IsApuReady(),
+                         (unsigned)UsbPdManager_IsApuCrossbarReady());
             s_hof[devIdx].heldNoted = TRUE;
         }
         return;
@@ -368,12 +381,20 @@ void UsbPd_Handoff_OnRequest(uint8 devIdx)
         return;
     }
 
+    /* C1: do NOT drop a 0xE0 just because Busy reads 0. The PORT_USER_REGS
+     * read above already succeeded, so this is a genuine Busy=0 (an I2C error
+     * would have returned above), i.e. the PD raised 0xE0 without setting Busy
+     * - the v0.6 anomaly. The payload still carries the desired state, so we
+     * apply the latest payload anyway and flag it. prv_ClearBusy() will leave
+     * 0x103D untouched because busy==0 (we never clear a Busy we do not own). */
     if (buf[USBPD_HOF_PAYLOAD_LEN] != 1u)
     {
-        Debug_Printf("[HOF %s] 0xE0 but busy=0x%02X (no pending request) - ignoring\r\n",
+        Debug_Printf("[HOF %s] 0xE0 with busy=0x%02X (PD did not set Busy) - ANOMALY: "
+                     "applying latest payload anyway, not dropping (C1)\r\n",
                      CYPD_DEVICES[devIdx].name,
                      (unsigned)buf[USBPD_HOF_PAYLOAD_LEN]);
-        return;
+        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
+                       ((uint32)devIdx << 8u) | 0x33u);
     }
 
     prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE);
@@ -398,6 +419,49 @@ void UsbPd_Handoff_OnTimeout(uint8 devIdx)
     {
         Debug_Printf("[HOF %s] 0xC0 with no active request (state %s) - noted\r\n",
                      CYPD_DEVICES[devIdx].name, prv_StateName(s_hof[devIdx].state));
+    }
+}
+
+void UsbPd_Handoff_Reconcile(uint8 devIdx)
+{
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];   /* [0..4] payload, [5] busy */
+    Cypd_Status_t st;
+    const char *name;
+
+    if (devIdx >= CYPD_DEVICE_COUNT)
+    {
+        return;
+    }
+    name = CYPD_DEVICES[devIdx].name;
+
+    /* Re-read payload + Busy and reconcile the EC view with the PD. Call after
+     * events the EC may have missed or mis-read: an I2C timeout / bus reinit,
+     * a 0xC0, an APU reset, or an S-state exit (the APU crossbar keeps its last
+     * state across an SoC reset, so the EC cannot rely on events alone). */
+    st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf, sizeof(buf));
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s] reconcile: USER_REGS read FAILED (err=%d)\r\n",
+                     name, (int)st);
+        return;
+    }
+
+    if ((buf[USBPD_HOF_PAYLOAD_LEN] == 1u) && (s_hof[devIdx].state == USBPD_HOF_IDLE))
+    {
+        Debug_Printf("[HOF %s] reconcile: Busy=1 with no active request - "
+                     "servicing outstanding request\r\n", name);
+        prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE);
+    }
+}
+
+void UsbPd_Handoff_StartupReconcile(void)
+{
+    uint8 i;
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        Debug_Printf("[HOF %s] startup reconcile (C6): checking for stale Busy\r\n",
+                     CYPD_DEVICES[i].name);
+        UsbPd_Handoff_Reconcile(i);
     }
 }
 
@@ -507,6 +571,8 @@ boolean UsbPd_Handoff_IsActive(void) { return FALSE; }
 void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5) { (void)devIdx; (void)payload5; }
 void UsbPd_Handoff_Capture(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_RunLive(uint8 devIdx) { (void)devIdx; }
+void UsbPd_Handoff_Reconcile(uint8 devIdx) { (void)devIdx; }
+void UsbPd_Handoff_StartupReconcile(void) { }
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs) { (void)mode; (void)delayMs; }
 void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out) { (void)devIdx; (void)out; }
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void) { return USBPD_APU_STUB_COMPLETE; }
