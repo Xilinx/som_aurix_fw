@@ -15,10 +15,15 @@
 #include "UsbPd_Hpi.h"
 #include "UsbPd_ApuProxy.h"
 #include "UsbPd_Hpd.h"
+#include "UsbPd_Handoff.h"
 #include "I2c_Slave.h"
 #include "NvLog.h"
 #include "Stm_Timer.h"
 #include "Uart_Debug.h"
+#include "Eru_FaultIsr.h"
+#include "AppPin.h"
+#include "Platform_PinCfg.h"
+#include "IfxPort.h"
 #include <string.h>
 
 
@@ -33,6 +38,25 @@ static UsbPd_HpiState_t  s_hpiState[CYPD_DEVICE_COUNT];  /* v0.2: full HPI state
 static boolean            s_devPresent[CYPD_DEVICE_COUNT];
 static uint8              s_devRuntimeFails[CYPD_DEVICE_COUNT];
 static uint16             s_devSpuriousCount[CYPD_DEVICE_COUNT];
+
+/* ---- Phase 2: ERU interrupt path ------------------------------------- */
+/* s_intrFlag / s_intrStampUs / s_intrCount are written in ISR context by
+ * UsbPdManager_IntrNotify() and read (and cleared) on CPU3 in Run(). CPU3 is
+ * the only consumer, so no lock is needed beyond 'volatile'. */
+static volatile boolean   s_intrFlag    = FALSE;
+static volatile uint32    s_intrCount   = 0u;
+static volatile uint64    s_intrStampUs = 0u;
+static uint32             s_lastLatencyUs = 0u;
+static uint32             s_maxLatencyUs  = 0u;
+static uint8              s_busyHold    = 0u;      /* fast-cadence countdown */
+static boolean            s_apuReady    = FALSE;   /* P15.5 high: APU out of reset */
+static boolean            s_apuReadyPrev = FALSE;
+/* Crossbar-Ready half of the readiness gate (USB_PD_Status[5]). The real
+ * read-back from the APU is wired in Phase 4 with the APU I2C layer; until
+ * then this defaults TRUE ("assume ready") so the existing real-0xE0 path is
+ * unchanged, and can be forced from the CLI for gate testing. */
+static boolean            s_crossbarReady = TRUE;
+static boolean            s_apuIntPrev   = FALSE;  /* P10.8 last level */
 
 /* ================================================================== */
 /*  Private helpers                                                   */
@@ -71,108 +95,271 @@ static void prv_RefreshHpiState(uint8 devIdx)
     }
 }
 
-static void prv_HandleEvent(uint8 devIdx, uint32 events)
+/* ------------------------------------------------------------------ */
+/*  Phase 2: ERU interrupt path                                        */
+/* ------------------------------------------------------------------ */
+
+void UsbPdManager_IntrNotify(void)
+{
+    /* ISR context — flag only, no I2C. Timestamp first so the latency
+     * measured on CPU3 counts from this edge. */
+    s_intrStampUs = Stm_GetTimeMicros();
+    s_intrCount++;
+    s_intrFlag = TRUE;
+}
+
+static boolean prv_PinHigh(const AppPin_t *p)
+{
+    return (boolean)IfxPort_getPinState(AppPin_GetPort(p->portIdx), p->pinIdx);
+}
+
+/* Read-and-clear the ERU flag and record the edge-to-service latency.
+ * CPU3 is the sole consumer; a new edge arriving after the clear simply
+ * re-sets the flag and is serviced on the next pass. */
+static boolean prv_ConsumeIntr(void)
+{
+    uint64 stamp;
+    uint32 lat;
+
+    if (!s_intrFlag)
+    {
+        return FALSE;
+    }
+    stamp = s_intrStampUs;
+    s_intrFlag = FALSE;
+
+    lat = (uint32)(Stm_GetTimeMicros() - stamp);
+    s_lastLatencyUs = lat;
+    if (lat > s_maxLatencyUs)
+    {
+        s_maxLatencyUs = lat;
+    }
+    return TRUE;
+}
+
+/* Track the two APU-side signals that share OGU3. In Phase 2 they are only
+ * decoded and traced; the APU command path that consumes P10.8 and the
+ * request replay gated on P15.5 are built in later phases. */
+static void prv_UpdateApuSignals(void)
+{
+    boolean rst    = prv_PinHigh(&PIN_APU_RESET_IN_L);  /* high = out of reset */
+    boolean apuInt = prv_PinHigh(&PIN_USBC_PD_INT);     /* high = cmd complete */
+
+    s_apuReady = rst;
+    if (rst && !s_apuReadyPrev)
+    {
+        Debug_Print("[USBPD] APU ready (P15.5 high)\r\n");
+    }
+    s_apuReadyPrev = rst;
+
+    if (apuInt && !s_apuIntPrev)
+    {
+        Debug_Print("[USBPD] APU cmd-complete edge (P10.8)\r\n");
+    }
+    s_apuIntPrev = apuInt;
+}
+
+/* Most events we can read in one service call before the loop re-checks. */
+#define USBPD_MAX_EVENTS_PER_SVC    8u
+
+/**
+ * Act on a single decoded HPI message (one RESPONSE / PD_RESPONSE entry).
+ * In Phase 1 we recognise and log every message code so attach / detach /
+ * contract and the AMD embedded events are visible in the log. The full
+ * state-machine reactions to the AMD events (0xE0-0xE3, 0xC0) are built in
+ * Phases 3, 5 and 6; here they are decoded and traced only.
+ */
+static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
 {
     const char *name = CYPD_DEVICES[devIdx].name;
 
-    if (events & CYPD_EVT_TYPEC_ATTACH)
+    /* Command responses (Success/error) are consumed inside the driver; by
+     * the time a message reaches us it should be an asynchronous event. */
+    if (!ev->isEvent)
     {
-        s_portState[devIdx] = USBPD_PORT_ATTACHED;
-        Debug_Printf("[USBPD %s] Type-C ATTACH\r\n", name);
-
-        uint32 nvData[4] = { devIdx, USBPD_PORT_ATTACHED, 0u, 0u };
-        NvLog_Write(NVLOG_EVT_USBPD_ATTACH, NVLOG_SRC_USBPD,
-                    NVLOG_SEV_INFO, nvData);
+        Debug_Printf("[USBPD %s] response code 0x%02X (%s)\r\n",
+                     name, ev->code, Cypd_EventName(ev->code));
+        return;
     }
 
-    if (events & CYPD_EVT_TYPEC_DETACH)
+    switch (ev->code)
     {
-        s_portState[devIdx] = USBPD_PORT_DETACHED;
-        Debug_Printf("[USBPD %s] Type-C DETACH\r\n", name);
+        case HPI_EVT_RESET_COMPLETE:
+            /* The controller rebooted on its own; its HPI setup is gone. */
+            Debug_Printf("[USBPD %s] RESET_COMPLETE - controller rebooted, "
+                         "re-running HPI init\r\n", name);
+            (void)Cypd_HpiInit(devIdx);
+            break;
 
-        /* Deassert HPD on detach */
-        UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);
+        case HPI_EVT_QUEUE_OVERFLOW:
+            /* An event was dropped. A full status re-sync belongs to Phase 5;
+             * for now we flag it so lost events are never silent. */
+            Debug_Printf("[USBPD %s] WARNING: event queue overflow - an event "
+                         "was dropped\r\n", name);
+            NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD,
+                           NVLOG_SEV_WARNING, ((uint32)devIdx << 8u) | 0x03u);
+            break;
 
-        uint32 nvData[4] = { devIdx, USBPD_PORT_DETACHED, 0u, 0u };
-        NvLog_Write(NVLOG_EVT_USBPD_DETACH, NVLOG_SRC_USBPD,
-                    NVLOG_SEV_INFO, nvData);
+        case HPI_EVT_TYPEC_CONNECT:
+            s_portState[devIdx] = USBPD_PORT_ATTACHED;
+            Debug_Printf("[USBPD %s] Type-C CONNECT\r\n", name);
+            {
+                uint32 nvData[4] = { devIdx, USBPD_PORT_ATTACHED, 0u, 0u };
+                NvLog_Write(NVLOG_EVT_USBPD_ATTACH, NVLOG_SRC_USBPD,
+                            NVLOG_SEV_INFO, nvData);
+            }
+            break;
+
+        case HPI_EVT_TYPEC_DISCONNECT:
+            s_portState[devIdx] = USBPD_PORT_DETACHED;
+            Debug_Printf("[USBPD %s] Type-C DISCONNECT\r\n", name);
+            UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);  /* drop HPD */
+            {
+                uint32 nvData[4] = { devIdx, USBPD_PORT_DETACHED, 0u, 0u };
+                NvLog_Write(NVLOG_EVT_USBPD_DETACH, NVLOG_SRC_USBPD,
+                            NVLOG_SEV_INFO, nvData);
+            }
+            break;
+
+        case HPI_EVT_PD_CONTRACT:
+            s_portState[devIdx] = USBPD_PORT_CONTRACT;
+            {
+                Cypd_PortStatus_t status;
+                if (Cypd_ReadPortStatus(devIdx, &status) == CYPD_OK)
+                {
+                    uint32 vbus_mV = (uint32)status.vbusVoltage_100mV * 100u;
+                    Debug_Printf("[USBPD %s] PD CONTRACT: VBUS=%u mV, CC%u, "
+                                 "%s, %s\r\n", name, (unsigned)vbus_mV,
+                                 status.cc2Polarity ? 2u : 1u,
+                                 status.isDfp ? "DFP" : "UFP",
+                                 status.isSource ? "source" : "sink");
+
+                    uint32 nvData[4] = { devIdx, vbus_mV,
+                                         (uint32)status.cc2Polarity,
+                                         (uint32)status.isDfp };
+                    NvLog_Write(NVLOG_EVT_USBPD_CONTRACT, NVLOG_SRC_USBPD,
+                                NVLOG_SEV_INFO, nvData);
+                }
+            }
+            break;
+
+        case HPI_EVT_OVER_CURRENT:
+            Debug_Printf("[USBPD %s] WARNING: VBUS Over-Current!\r\n", name);
+            NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD,
+                           NVLOG_SEV_ERROR, ((uint32)devIdx << 8u) | 0x02u);
+            break;
+
+        case HPI_EVT_OVER_VOLTAGE:
+            Debug_Printf("[USBPD %s] WARNING: VBUS Over-Voltage!\r\n", name);
+            NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD,
+                           NVLOG_SEV_ERROR, ((uint32)devIdx << 8u) | 0x01u);
+            break;
+
+        case HPI_EVT_DP_MODE_ENTERED:
+        case HPI_EVT_DP_STATUS_UPDATE:
+            Debug_Printf("[USBPD %s] DP event %s (0x%02X)\r\n",
+                         name, Cypd_EventName(ev->code), ev->code);
+            break;
+
+        /* AMD embedded event 0xE0: APU alt-mode request. Phase 3 drives the
+         * PD-to-EC hand-off state machine (payload read + APU stub + busy). */
+        case HPI_EVT_AMD_APU_REQUEST:
+            Debug_Printf("[USBPD %s] AMD 0xE0 APU request (event dataLen=%u)\r\n",
+                         name, (unsigned)ev->dataLen);
+            UsbPd_Handoff_OnRequest(devIdx);
+            break;
+
+        /* AMD embedded event 0xC0: the PD's WAIT_EC timer expired. Phase 3
+         * runs the recovery path and clears busy. */
+        case HPI_EVT_AMD_APU_TIMEOUT:
+            Debug_Printf("[USBPD %s] AMD 0xC0 APU-wait timeout (event dataLen=%u)\r\n",
+                         name, (unsigned)ev->dataLen);
+            UsbPd_Handoff_OnTimeout(devIdx);
+            break;
+
+        /* HPD events stay decode-only until Phase 6. */
+        case HPI_EVT_AMD_HPD_LOW_HIGH:
+        case HPI_EVT_AMD_HPD_HIGH_LOW:
+        case HPI_EVT_AMD_HPD_IRQ:
+            Debug_Printf("[USBPD %s] AMD HPD event %s (0x%02X), %u data byte(s)\r\n",
+                         name, Cypd_EventName(ev->code), ev->code,
+                         (unsigned)ev->dataLen);
+            break;
+
+        default:
+            Debug_Printf("[USBPD %s] unhandled event 0x%02X\r\n",
+                         name, ev->code);
+            break;
     }
 
-    if (events & CYPD_EVT_PD_CONTRACT)
-    {
-        s_portState[devIdx] = USBPD_PORT_CONTRACT;
-
-        Cypd_PortStatus_t status;
-        if (Cypd_ReadPortStatus(devIdx, &status) == CYPD_OK)
-        {
-            uint32 vbus_mV = (uint32)status.vbusVoltage_100mV * 100u;
-            Debug_Printf("[USBPD %s] PD CONTRACT: VBUS=%u mV, CC%u, %s\r\n",
-                         name, (unsigned)vbus_mV,
-                         status.cc2Polarity ? 2u : 1u,
-                         status.isDfp ? "DFP" : "UFP");
-
-            uint32 nvData[4] = { devIdx, vbus_mV,
-                                 (uint32)status.cc2Polarity,
-                                 (uint32)status.isDfp };
-            NvLog_Write(NVLOG_EVT_USBPD_CONTRACT, NVLOG_SRC_USBPD,
-                        NVLOG_SEV_INFO, nvData);
-        }
-    }
-
-    /* v0.2: DP HPD events from PD controller */
-    if (events & HPI_EVT_DP_HPD)
-    {
-        /* Read HPD state from HPI to determine HIGH/LOW/IRQ */
-        /* For now, map alt-mode active → HPD HIGH, inactive → HPD LOW */
-        UsbPd_HpiState_t *hpi = &s_hpiState[devIdx];
-        if (hpi->altModeStatus & (HPI_ALT_DP_ACTIVE | HPI_ALT_USB4_ACTIVE))
-        {
-            UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_HIGH);
-        }
-        else
-        {
-            UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);
-        }
-    }
-
-    if (events & CYPD_EVT_VBUS_OVP)
-    {
-        Debug_Printf("[USBPD %s] WARNING: VBUS Over-Voltage!\r\n", name);
-        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD,
-                       NVLOG_SEV_ERROR,
-                       ((uint32)devIdx << 8u) | 0x01u);
-    }
-
-    if (events & CYPD_EVT_VBUS_OCP)
-    {
-        Debug_Printf("[USBPD %s] WARNING: VBUS Over-Current!\r\n", name);
-        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD,
-                       NVLOG_SEV_ERROR,
-                       ((uint32)devIdx << 8u) | 0x02u);
-    }
-
-    /* Refresh full HPI state after any event */
+    /* Refresh the cached HPI/APU state after any event. */
     prv_RefreshHpiState(devIdx);
 }
 
-static void prv_ServiceDevice(uint8 devIdx, uint8 intr)
+/**
+ * Drain and dispatch every pending HPI message for one controller.
+ * @param pServiced Output: number of messages handled (0 = spurious INT).
+ * @return CYPD_OK if the service completed, or an I2C error.
+ */
+static Cypd_Status_t prv_ServiceDevice(uint8 devIdx, uint8 *pServiced)
 {
-    uint8 clearMask = 0u;
+    Cypd_Event_t evts[USBPD_MAX_EVENTS_PER_SVC];
+    uint8 count = 0u;
+    uint8 i;
+    Cypd_Status_t st;
 
-    if (intr & CYPD_INTR_PORT_EVENT)
+    *pServiced = 0u;
+    st = Cypd_ServiceInterrupts(devIdx, evts, USBPD_MAX_EVENTS_PER_SVC, &count);
+    if (st != CYPD_OK)
     {
-        uint32 events = 0u;
-        if (Cypd_ReadPortEvent(devIdx, &events) == CYPD_OK)
-        {
-            prv_HandleEvent(devIdx, events);
-            clearMask |= CYPD_INTR_PORT_EVENT;
-        }
+        return st;
+    }
+    for (i = 0u; i < count; i++)
+    {
+        prv_HandleMessage(devIdx, &evts[i]);
+    }
+    *pServiced = count;
+    return CYPD_OK;
+}
+
+/**
+ * Attempt to bring one controller up (DEVICE_MODE check, HPI software reset
+ * only if it is in the bootloader; no GPIO reset), and on success mark it
+ * present and prime its HPI/APU state. Clears the per-device fault counters so
+ * a device recovered at runtime starts from a clean slate.
+ * @return TRUE if the controller is present after the attempt.
+ */
+static boolean prv_BringUpDevice(uint8 devIdx)
+{
+    Cypd_Status_t st = Cypd_HardReset(devIdx);
+    if (st != CYPD_OK)
+    {
+        s_devPresent[devIdx] = FALSE;
+        Debug_Printf("[USBPD %s] INIT FAILED (err=%d) - polling disabled\r\n",
+                     CYPD_DEVICES[devIdx].name, (int)st);
+        return FALSE;
     }
 
-    if (clearMask != 0u)
+    /* Run the HPIv2 bring-up handshake (drain Reset-Complete, program
+     * EVENT_MASK, send EC-Init-Complete). Treat a failure here as a failed
+     * bring-up so the periodic recovery path retries the whole sequence. */
+    st = Cypd_HpiInit(devIdx);
+    if (st != CYPD_OK)
     {
-        Cypd_ClearIntr(devIdx, clearMask);
+        s_devPresent[devIdx] = FALSE;
+        Debug_Printf("[USBPD %s] HPI INIT FAILED (err=%d) - polling disabled\r\n",
+                     CYPD_DEVICES[devIdx].name, (int)st);
+        return FALSE;
     }
+
+    s_devPresent[devIdx]       = TRUE;
+    s_devRuntimeFails[devIdx]  = 0u;
+    s_devSpuriousCount[devIdx] = 0u;
+    Debug_Printf("[USBPD %s] Init OK\r\n", CYPD_DEVICES[devIdx].name);
+
+    /* Initial HPI state read */
+    prv_RefreshHpiState(devIdx);
+    return TRUE;
 }
 
 /* ================================================================== */
@@ -187,8 +374,15 @@ void UsbPdManager_Init(void)
     UsbPd_Hpd_Init();
     UsbPd_ApuProxy_Init();
 
+    /* Phase 2: receive the PD INTR#/APU edges from the ERU (flag only).
+     * The ERU channels and OGU3 are configured by Eru_FaultIsr_Init() and
+     * the SCUERU3 vector is enabled on CPU3 by Eru_PdAlertIsr_Attach(). */
+    Eru_RegisterCallback(ERU_CB_PD_ALERT, UsbPdManager_IntrNotify);
+
+    /* Phase 3: the 0xE0 PD-to-EC hand-off state machine (APU stubbed). */
+    UsbPd_Handoff_Init();
+
     uint8 i;
-    Cypd_Status_t st;
 
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
     {
@@ -199,31 +393,73 @@ void UsbPdManager_Init(void)
 
         memset(&s_hpiState[i], 0, sizeof(UsbPd_HpiState_t));
 
-        st = Cypd_HardReset(i);
-        if (st != CYPD_OK)
-        {
-            Debug_Printf("[USBPD %s] INIT FAILED (err=%d) — polling disabled\r\n",
-                         CYPD_DEVICES[i].name, (int)st);
-        }
-        else
-        {
-            s_devPresent[i] = TRUE;
-            Debug_Printf("[USBPD %s] Init OK\r\n", CYPD_DEVICES[i].name);
+        (void)prv_BringUpDevice(i);
+    }
 
-            /* Initial HPI state read */
-            prv_RefreshHpiState(i);
+    /* If a PD controller already has Busy=1 at EC startup, the outstanding
+     * request is stale (it predates this EC boot). Service it so the APU is
+     * returned to a known state and Busy is cleared - covers an EC crash +
+     * restart while a hand-off was in flight. */
+    UsbPd_Handoff_StartupReconcile();
+}
+
+uint8 UsbPdManager_Reinit(void)
+{
+    uint8 i;
+    uint8 present = 0u;
+
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        if (!s_devPresent[i])
+        {
+            (void)prv_BringUpDevice(i);
+        }
+        if (s_devPresent[i])
+        {
+            present++;
         }
     }
+    return present;
 }
 
 void UsbPdManager_Run(void)
 {
     static uint32 s_lastPoll = 0u;
     static uint32 s_lastRefresh = 0u;
+    static uint32 s_lastReinit = 0u;
     uint8 i;
+    boolean intr;
+    boolean activity = FALSE;
+    uint32  pollIv;
+    boolean due;
 
-    if (!Stm_IsElapsedMs(&s_lastPoll, USBPD_MGR_POLL_INTERVAL_MS))
+    /* Phase 2: consume the ERU edge (if any) and update the APU-side
+     * signals before deciding whether to service the HPI this pass. */
+    intr = prv_ConsumeIntr();
+    prv_UpdateApuSignals();
+
+    /* Recovery: periodically retry any controller that is not present, so a
+     * device that comes up late or a transient I2C error no longer disables
+     * USB PD until the next AURIX reset. */
+    if (Stm_IsElapsedMs(&s_lastReinit, USBPD_REINIT_INTERVAL_MS))
     {
+        for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+        {
+            if (!s_devPresent[i])
+            {
+                (void)prv_BringUpDevice(i);
+            }
+        }
+    }
+
+    /* Adaptive service gate: service immediately on an ERU edge, otherwise at
+     * the fast 5 ms cadence while busy or the idle 50 ms cadence when quiet.
+     * Stm_IsElapsedMs() resets its timestamp when it reports elapsed. */
+    pollIv = (s_busyHold > 0u) ? USBPD_BUSY_POLL_MS : USBPD_IDLE_POLL_MS;
+    due = Stm_IsElapsedMs(&s_lastPoll, pollIv);
+    if (!intr && !due)
+    {
+        UsbPd_Hpd_Run();
         return;
     }
 
@@ -236,14 +472,16 @@ void UsbPdManager_Run(void)
 
         if (Cypd_IsIntAsserted(i))
         {
-            uint8 intr = 0u;
-            if (Cypd_ReadIntrReg(i, &intr) != CYPD_OK)
+            uint8 serviced = 0u;
+
+            /* Drain and dispatch every queued HPI message. */
+            if (prv_ServiceDevice(i, &serviced) != CYPD_OK)
             {
                 s_devRuntimeFails[i]++;
                 if (s_devRuntimeFails[i] >= USBPD_RUNTIME_FAIL_LIMIT)
                 {
                     s_devPresent[i] = FALSE;
-                    Debug_Printf("[USBPD %s] I2C failed %u times — disabling\r\n",
+                    Debug_Printf("[USBPD %s] I2C failed %u times - disabling\r\n",
                                  CYPD_DEVICES[i].name,
                                  (unsigned)s_devRuntimeFails[i]);
                     Cypd_RecoverBus(i);
@@ -253,14 +491,16 @@ void UsbPdManager_Run(void)
 
             s_devRuntimeFails[i] = 0u;
 
-            if (intr == 0u)
+            /* INT_L asserted but nothing in the queue: count as spurious and
+             * disable the port if it stays stuck low. */
+            if (serviced == 0u)
             {
                 s_devSpuriousCount[i]++;
                 if (s_devSpuriousCount[i] >= USBPD_SPURIOUS_INT_LIMIT)
                 {
                     s_devPresent[i] = FALSE;
                     Debug_Printf("[USBPD %s] INT_L stuck low (%u spurious) "
-                                 "— disabling\r\n",
+                                 "- disabling\r\n",
                                  CYPD_DEVICES[i].name,
                                  (unsigned)s_devSpuriousCount[i]);
                 }
@@ -268,12 +508,28 @@ void UsbPdManager_Run(void)
             }
 
             s_devSpuriousCount[i] = 0u;
-            prv_ServiceDevice(i, intr);
+            activity = TRUE;    /* an event was handled: keep the fast cadence */
         }
         else
         {
             s_devSpuriousCount[i] = 0u;
         }
+    }
+
+    /* Phase 3: advance the hand-off state machine + APU-stub timers. */
+    UsbPd_Handoff_Run();
+
+    /* Hold the fast (5 ms) cadence for a few services after any activity, so
+     * a plug/unplug burst is drained promptly, then decay to the 50 ms idle
+     * cadence. A still-asserted edge flag, or an open hand-off request, also
+     * keeps us busy (a hand-off cannot run at the 50 ms idle rate). */
+    if (activity || s_intrFlag || UsbPd_Handoff_IsActive())
+    {
+        s_busyHold = USBPD_BUSY_HOLD_TICKS;
+    }
+    else if (s_busyHold > 0u)
+    {
+        s_busyHold--;
     }
 
     /* v0.2: periodic HPI state refresh (even without events, for APU proxy) */
@@ -315,13 +571,19 @@ uint32 UsbPdManager_GetPortStatusWord(uint8 portIdx)
     {
         w |= USBPD_STAT_DEV_PRESENT;
     }
-    /* Roles and alt modes are only meaningful while a partner is attached. */
-    if (s_hpiState[portIdx].connected)
+    /* Per HPI spec Table 74, the current data/power role fields are valid
+     * only while a PD contract exists (PD_STATUS b10). Gate the role bits on
+     * the contract, not just on the Type-C connection. Alt modes stay gated on
+     * the connection. */
+    if (s_hpiState[portIdx].contractValid)
     {
         if ((s_hpiState[portIdx].pdStatus & HPI_PD_DATA_ROLE) != 0u)
             w |= USBPD_STAT_DATA_DFP;
         if ((s_hpiState[portIdx].pdStatus & HPI_PD_PORT_ROLE) != 0u)
             w |= USBPD_STAT_PWR_SOURCE;
+    }
+    if (s_hpiState[portIdx].connected)
+    {
         if ((s_hpiState[portIdx].altModeStatus & HPI_ALT_DP_ACTIVE) != 0u)
             w |= USBPD_STAT_ALT_DP;
         if ((s_hpiState[portIdx].altModeStatus & HPI_ALT_TBT3_ACTIVE) != 0u)
@@ -346,6 +608,56 @@ uint32 UsbPdManager_GetFaultFlags(void)
     return f;
 }
 
+boolean UsbPdManager_IntrPending(void)
+{
+    return s_intrFlag;
+}
+
+boolean UsbPdManager_IsBusy(void)
+{
+    return (boolean)(s_busyHold > 0u);
+}
+
+boolean UsbPdManager_IsApuReady(void)
+{
+    return s_apuReady;
+}
+
+boolean UsbPdManager_IsApuCrossbarReady(void)
+{
+    return s_crossbarReady;
+}
+
+/* Full readiness gate before any APU write/retry: the APU must be out of
+ * reset (P15.5) AND its crossbar must be ready (USB_PD_Status[5]). The EC
+ * previously gated on P15.5 alone. */
+boolean UsbPdManager_IsApuReadyForWrite(void)
+{
+    return (boolean)(s_apuReady && s_crossbarReady);
+}
+
+void UsbPdManager_SetCrossbarReady(boolean ready)
+{
+    s_crossbarReady = ready;
+    Debug_Printf("[USBPD] crossbar-ready forced to %u (USB_PD_Status[5])\r\n",
+                 (unsigned)ready);
+}
+
+void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
+{
+    if (out == NULL_PTR)
+    {
+        return;
+    }
+    out->edgeCount     = s_intrCount;
+    out->lastLatencyUs = s_lastLatencyUs;
+    out->maxLatencyUs  = s_maxLatencyUs;
+    out->flagPending   = s_intrFlag;
+    out->busy          = (boolean)(s_busyHold > 0u);
+    out->apuReady      = s_apuReady;
+    out->apuIntLevel   = s_apuIntPrev;
+}
+
 #else /* USBPD_FEATURE_ENABLE == 0 */
 
 void UsbPdManager_Init(void)
@@ -364,5 +676,17 @@ UsbPd_PortState_t UsbPdManager_GetPortState(uint8 portIdx)
 uint32 UsbPdManager_GetPortStatusWord(uint8 portIdx) { (void)portIdx; return 0u; }
 
 uint32 UsbPdManager_GetFaultFlags(void) { return 0u; }
+
+void    UsbPdManager_IntrNotify(void) { }
+boolean UsbPdManager_IntrPending(void) { return FALSE; }
+boolean UsbPdManager_IsBusy(void) { return FALSE; }
+boolean UsbPdManager_IsApuReady(void) { return FALSE; }
+boolean UsbPdManager_IsApuCrossbarReady(void) { return FALSE; }
+boolean UsbPdManager_IsApuReadyForWrite(void) { return FALSE; }
+void    UsbPdManager_SetCrossbarReady(boolean ready) { (void)ready; }
+void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
+{
+    if (out != NULL_PTR) { memset(out, 0, sizeof(*out)); }
+}
 
 #endif

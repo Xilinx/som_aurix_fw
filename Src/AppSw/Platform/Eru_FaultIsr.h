@@ -23,6 +23,7 @@
 #define ERU_PRIO_THERMTRIP      20u
 #define ERU_PRIO_CARRIER_HOT    21u
 #define ERU_PRIO_WD_STROBE      22u
+#define ERU_PRIO_PD_ALERT       23u
 
 /* Callback identifiers */
 typedef enum
@@ -30,7 +31,8 @@ typedef enum
     ERU_CB_THERMTRIP    = 0u,
     ERU_CB_CARRIER_HOT  = 1u,
     ERU_CB_WD_STROBE    = 2u,
-    ERU_CB_COUNT        = 3u
+    ERU_CB_PD_ALERT     = 3u,   /* USB-C PD INTR# / APU signals (CPU3) */
+    ERU_CB_COUNT        = 4u
 } Eru_CallbackId_t;
 
 /* Callback function type — called from ISR context, keep short. */
@@ -50,6 +52,14 @@ void Eru_FaultIsr_Init(void);
  *        Call from CPU1 before Eru_FaultIsr_Init() enables the SRC.
  */
 void Eru_ThermtripIsr_Attach(void);
+
+/**
+ * @brief Install the USB-C PD/APU ERU vector on CPU3 and enable its SRC.
+ *        Call from CPU3 after Eru_FaultIsr_Init() has configured the
+ *        channels. The SRC is enabled here (not in Eru_FaultIsr_Init) so an
+ *        early edge cannot trap before CPU3 has a handler.
+ */
+void Eru_PdAlertIsr_Attach(void);
 
 /**
  * @brief  Register a callback for a specific ERU event.

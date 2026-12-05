@@ -25,7 +25,8 @@
 static Eru_Callback_t s_callbacks[ERU_CB_COUNT] = {
     NULL_PTR,   /* ERU_CB_THERMTRIP */
     NULL_PTR,   /* ERU_CB_CARRIER_HOT */
-    NULL_PTR    /* ERU_CB_WD_STROBE */
+    NULL_PTR,   /* ERU_CB_WD_STROBE */
+    NULL_PTR    /* ERU_CB_PD_ALERT */
 };
 
 /* ---- ISR Handlers -------------------------------------------------------
@@ -58,6 +59,16 @@ IFX_INTERRUPT(eruWdStrobeISR, 0, ERU_PRIO_WD_STROBE)
     }
 }
 
+/* USB-C PD INTR# / APU signals. Runs on CPU3 (the USB-PD core and sole
+ * I2C0 master). The callback only sets a flag; CPU3 does all the I2C. */
+IFX_INTERRUPT(eruPdAlertISR, 3, ERU_PRIO_PD_ALERT)
+{
+    if (s_callbacks[ERU_CB_PD_ALERT] != NULL_PTR)
+    {
+        s_callbacks[ERU_CB_PD_ALERT]();
+    }
+}
+
 /* ---- Public API --------------------------------------------------------- */
 
 void Eru_RegisterCallback(Eru_CallbackId_t id, Eru_Callback_t cb)
@@ -71,6 +82,15 @@ void Eru_RegisterCallback(Eru_CallbackId_t id, Eru_Callback_t cb)
 void Eru_ThermtripIsr_Attach(void)
 {
     IfxCpu_Irq_installInterruptHandler(&eruThermtripISR, ERU_PRIO_THERMTRIP);
+}
+
+void Eru_PdAlertIsr_Attach(void)
+{
+    /* Install the vector on the calling core (CPU3), then enable the SRC.
+     * Eru_FaultIsr_Init() already configured the channels and OGU3 but left
+     * SCUERU3 disabled, so no edge can trap before this handler exists. */
+    IfxCpu_Irq_installInterruptHandler(&eruPdAlertISR, ERU_PRIO_PD_ALERT);
+    IfxSrc_enable(&MODULE_SRC.SCU.SCUERU[3]);
 }
 
 void Eru_FaultIsr_Init(void)
@@ -159,6 +179,54 @@ void Eru_FaultIsr_Init(void)
     IfxCpu_Irq_installInterruptHandler(&eruWdStrobeISR, ERU_PRIO_WD_STROBE);
 
     Debug_Print("[ERU] WD_STROBE# (P20.9): rising edge -> OGU2\r\n");
+
+    /* ==================================================================
+     * USB-C PD / APU signals -> OGU3 -> SCUERU3 -> CPU3
+     *
+     *   ERUIN0  P10.7  PD ALERT#        falling edge (wired-OR, active low)
+     *   ERUIN1  P10.8  APU USBC_PD_INT  rising edge  (active high, cmd done)
+     *   ERUIN4  P15.5  APU_RESET_IN_L   both edges   (APU-ready tracking)
+     *
+     * Only one OGU is spare: OGU0/1/2 serve CARRIER_HOT, THERMTRIP# and
+     * WD_STROBE#. The three low-rate USB-C inputs are therefore OR-combined
+     * onto OGU3, and the CPU3 USB-PD task reads the pin levels to tell them
+     * apart. The ISR only sets a flag; all I2C stays on CPU3.
+     *
+     * SCUERU3 is initialised here for CPU3 but left disabled; CPU3 enables it
+     * from Eru_PdAlertIsr_Attach() once its handler is installed.
+     * ================================================================== */
+    IfxScuEru_selectExternalInput(IfxScuEru_InputChannel_0,
+                                  IfxScuEru_ExternalInputSelection_0);
+    IfxScuEru_enableFallingEdgeDetection(IfxScuEru_InputChannel_0);
+    IfxScuEru_disableRisingEdgeDetection(IfxScuEru_InputChannel_0);
+    IfxScuEru_enableTriggerPulse(IfxScuEru_InputChannel_0);
+    IfxScuEru_connectTrigger(IfxScuEru_InputChannel_0,
+                             IfxScuEru_OutputChannel_3);
+
+    IfxScuEru_selectExternalInput(IfxScuEru_InputChannel_1,
+                                  IfxScuEru_ExternalInputSelection_0);
+    IfxScuEru_enableRisingEdgeDetection(IfxScuEru_InputChannel_1);
+    IfxScuEru_disableFallingEdgeDetection(IfxScuEru_InputChannel_1);
+    IfxScuEru_enableTriggerPulse(IfxScuEru_InputChannel_1);
+    IfxScuEru_connectTrigger(IfxScuEru_InputChannel_1,
+                             IfxScuEru_OutputChannel_3);
+
+    IfxScuEru_selectExternalInput(IfxScuEru_InputChannel_4,
+                                  IfxScuEru_ExternalInputSelection_0);
+    IfxScuEru_enableRisingEdgeDetection(IfxScuEru_InputChannel_4);
+    IfxScuEru_enableFallingEdgeDetection(IfxScuEru_InputChannel_4);
+    IfxScuEru_enableTriggerPulse(IfxScuEru_InputChannel_4);
+    IfxScuEru_connectTrigger(IfxScuEru_InputChannel_4,
+                             IfxScuEru_OutputChannel_3);
+
+    IfxScuEru_setInterruptGatingPattern(IfxScuEru_OutputChannel_3,
+                                        IfxScuEru_InterruptGatingPattern_alwaysActive);
+
+    src = &MODULE_SRC.SCU.SCUERU[3];
+    IfxSrc_init(src, IfxSrc_Tos_cpu3, ERU_PRIO_PD_ALERT);
+    /* SRC enabled later by Eru_PdAlertIsr_Attach() on CPU3. */
+
+    Debug_Print("[ERU] USB-C PD/APU (P10.7/P10.8/P15.5) -> OGU3 -> CPU3\r\n");
 
     Debug_Print("[ERU] Init complete.\r\n");
 }

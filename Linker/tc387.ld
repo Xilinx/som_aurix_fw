@@ -123,6 +123,39 @@ LCF_STARTPTR_NC_CPU3 = 0xA0130140;
 
 RESET = LCF_STARTPTR_NC_CPU0;
 
+/* ---- PFlash A/B image map (FW-MGMT-05) --------------------------------
+ * Physical PFlash, non-cached (0xA...) addresses; the cached alias is 0x8...
+ *   PF0 0xA0000000 3 MB | PF1 0xA0300000 3 MB | PF2 0xA0600000 3 MB
+ *   PF3 0xA0900000 1 MB
+ *
+ * SOTA swap window, 4 MB per bank:
+ *   Bank A : 0xA0000000 - 0xA03FFFFF   PF0 + low 1 MB of PF1
+ *   Bank B : 0xA0600000 - 0xA09FFFFF   PF2 + PF3
+ *   Unused : 0xA0400000 - 0xA05FFFFF   high 2 MB of PF1, not swapped
+ *
+ * There is deliberately no bank B region below.  The image is linked once,
+ * to the bank A window; the swap hardware (UCB_SWAP, SCU_SWAPCTRL) maps the
+ * active bank into that window, so the same binary runs from A or B.  OTA
+ * writes it to the inactive bank's physical address (PFlash.h, Swap.c).
+ *
+ * Program memory limit: the pfls0..pfls3 regions allow 1280 KB of image,
+ * 0x80000000 - 0x8013FFFF (pfls0 1088 KB, pfls1..3 64 KB each, one per CPU
+ * for its trap/interrupt tables and start code).  The 4 MB bank size is the
+ * erase/write unit, not the link limit.  Every PFlash region must stay
+ * inside the 4 MB window; the ASSERTs after MEMORY enforce this.
+ *
+ * Non-PFlash dependencies for swap and configuration data:
+ *   dfls0 (DFlash0, 0xAF000000): no sections are linked here.  The firmware
+ *     uses the first 256 KB (DFlash.h): SOTA metadata 4 KB, NvLog 128 KB,
+ *     USB-C config 16 KB, reserved 108 KB.
+ *   ucb (0xAF400000): BMHD ORIG/COPY are linked below.  UCB_SWAP ORIG at
+ *     0xAF402E00 and COPY at 0xAF403E00 hold the 16 swap entries; they are
+ *     provisioned by tools/gen_ucb_swap.py and written at run time by Swap.c,
+ *     not linked into the image.
+ * ----------------------------------------------------------------------- */
+LCF_SOTA_WINDOW_START = 0x80000000;
+LCF_SOTA_WINDOW_SIZE  = 4M;
+
 MEMORY
 {
     dsram3_local (w!xp): org = 0xd0000000, len = 96K
@@ -174,6 +207,10 @@ MEMORY
     lmuram (w!xp): org = 0x90040000, len = 128K
     lmuram_nc (w!xp): org = 0xb0040000, len = 128K
 }
+
+ASSERT(ORIGIN(pfls0) + LENGTH(pfls0) <= ORIGIN(pfls1), "pfls0 overlaps pfls1")
+ASSERT(ORIGIN(pfls3) + LENGTH(pfls3) <= LCF_SOTA_WINDOW_START + LCF_SOTA_WINDOW_SIZE,
+       "PFlash image exceeds the 4 MB SOTA swap window (bank A)")
 
 /* map local memory address to a global address */
 REGION_MAP( CPU0 , ORIGIN(dsram0_local), LENGTH(dsram0_local), ORIGIN(dsram0))

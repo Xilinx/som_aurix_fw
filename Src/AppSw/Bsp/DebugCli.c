@@ -21,6 +21,7 @@
 #include "SelfTest.h"
 #include "SysMonitor.h"
 #include "UsbPd_Manager.h"
+#include "UsbPd_Handoff.h"
 #include "Platform_PinCfg.h"
 #include "FwUpdate.h"
 #include "I2c_Master.h"
@@ -190,7 +191,15 @@ static void prv_CmdHelp(void)
         "  nvlog recent [N]  Last N events\r\n"
         "  fusa        FUSA_SPI register dump\r\n"
         "  bist        POST/BIST status\r\n"
-        "  usbpd       USB PD port states\r\n"
+        "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
+        "              'usbpd dump' snapshot, 'usbpd int' ERU stats,\r\n"
+        "              'usbpd e0 [port]' inject a canned 0xE0 hand-off,\r\n"
+        "              'usbpd e0 live [port]' run the real PD payload,\r\n"
+        "              'usbpd capture [port]' read-only hand-off snapshot,\r\n"
+        "              'usbpd apu complete|timeout [ms]' set the APU stub,\r\n"
+        "              'usbpd crossbar [0|1]' show/force the readiness gate,\r\n"
+        "              'usbpd reconcile [port]' re-read Busy and service it,\r\n"
+        "              'usbpd handoff' Phase 3 hand-off status)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
         "  version     Firmware version\r\n"
@@ -466,20 +475,360 @@ static void prv_CmdVersion(void)
     Debug_Printf("  TC387 COM-HPC Controller v0.3\r\n");
 }
 
-static void prv_CmdUsbPd(void)
+static const char *prv_PortStateStr(UsbPd_PortState_t st)
+{
+    switch (st)
+    {
+        case USBPD_PORT_ATTACHED:  return "ATTACHED";
+        case USBPD_PORT_CONTRACT:  return "CONTRACT";
+        default:                   return "DETACHED";
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/*  usbpd dump: read-only raw snapshot of each PD controller                 */
+/* ------------------------------------------------------------------------ */
+
+/* Read one RESPONSE / PD_RESPONSE message (2-byte header plus optional
+ * payload) and print it raw, with its name. Reads only: the HPIv2 spec says
+ * the EC clears a message by writing INTR_REG, not by reading the slot. */
+static void prv_UsbPdDumpMessage(const char *label, uint8 devIdx,
+                                 uint16 respReg, uint16 dataReg)
+{
+    uint8 msg[2] = {0u, 0u};
+    uint8 payload[CYPD_EVENT_DATA_MAX];
+    uint8 n;
+    uint8 k;
+    Cypd_Status_t st;
+
+    st = Cypd_HpiRead(devIdx, respReg, msg, 2u);
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("  %s: I2C read error (%d)\r\n", label, (int)st);
+        return;
+    }
+
+    Debug_Printf("  %s: code 0x%02X %s (%s), len %u\r\n", label,
+                 (unsigned)msg[0], Cypd_EventName(msg[0]),
+                 ((msg[0] & HPI_RESP_IS_EVENT) != 0u) ? "event" : "command reply",
+                 (unsigned)msg[1]);
+
+    n = (msg[1] > CYPD_EVENT_DATA_MAX) ? CYPD_EVENT_DATA_MAX : msg[1];
+    if ((n > 0u) && (dataReg != 0u))
+    {
+        st = Cypd_HpiRead(devIdx, dataReg, payload, n);
+        if (st == CYPD_OK)
+        {
+            Debug_Print("    payload:");
+            for (k = 0u; k < n; k++)
+            {
+                Debug_Printf(" %02X", (unsigned)payload[k]);
+            }
+            Debug_Print("\r\n");
+        }
+    }
+}
+
+static void prv_UsbPdDumpDevice(uint8 devIdx)
+{
+    const Cypd_DevCfg_t *d = &CYPD_DEVICES[devIdx];
+    uint8   intr = 0u;
+    uint8   tc = 0u;
+    uint8   pd[4] = {0u, 0u, 0u, 0u};
+    uint8   vbus[2] = {0u, 0u};
+    uint32  pdWord;
+    uint16  vbusRaw;
+    Cypd_Status_t st;
+
+    Debug_Printf("[USBPD DUMP %s (0x%02X)]\r\n", d->name, (unsigned)d->i2cAddr);
+
+    Debug_Printf("  INT# pin P%u.%u      : %s   manager sees asserted: %s\r\n",
+                 (unsigned)d->intPin.portIdx, (unsigned)d->intPin.pinIdx,
+                 prv_ReadPin(&d->intPin) ? "high" : "low ",
+                 Cypd_IsIntAsserted(devIdx) ? "yes" : "no");
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_INTR_REG, &intr, 1u);
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("  INTR_REG 0x0006   : I2C read error (%d), stopping\r\n", (int)st);
+        return;
+    }
+    Debug_Printf("  INTR_REG 0x0006   : 0x%02X  dev=%u port0=%u port1=%u\r\n",
+                 (unsigned)intr,
+                 (unsigned)((intr & HPI_INTR_DEV) != 0u),
+                 (unsigned)((intr & HPI_INTR_PORT0) != 0u),
+                 (unsigned)((intr & HPI_INTR_PORT1) != 0u));
+
+    /* Only a set INTR_REG bit means the matching slot holds a message. */
+    if ((intr & HPI_INTR_DEV) != 0u)
+    {
+        prv_UsbPdDumpMessage("RESPONSE 0x007E   ", devIdx, HPI_REG_RESPONSE, 0u);
+    }
+    else
+    {
+        Debug_Print("  RESPONSE 0x007E   : no message (INTR dev bit clear)\r\n");
+    }
+
+    if ((intr & HPI_INTR_PORT0) != 0u)
+    {
+        prv_UsbPdDumpMessage("PD_RESPONSE 0x1400", devIdx,
+                             HPI_REG_PD_RESPONSE, HPI_REG_PD_RESPONSE_DATA);
+    }
+    else
+    {
+        Debug_Print("  PD_RESPONSE 0x1400: no message (INTR port0 bit clear)\r\n");
+    }
+
+    /* Port-0 status registers. */
+    st = Cypd_HpiRead(devIdx, HPI_REG_TYPE_C_STATUS, &tc, 1u);
+    if (st == CYPD_OK)
+    {
+        Debug_Printf("  TYPE_C_STATUS 0x100C: 0x%02X  connected=%u cc=%s type=%u\r\n",
+                     (unsigned)tc,
+                     (unsigned)((tc & HPI_TC_ATTACHED) != 0u),
+                     ((tc & HPI_TC_CC_POLARITY_CC2) != 0u) ? "CC2" : "CC1",
+                     (unsigned)((tc >> 2u) & 0x07u));
+    }
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_PD_STATUS, pd, 4u);
+    if (st == CYPD_OK)
+    {
+        pdWord = (uint32)pd[0] | ((uint32)pd[1] << 8u) |
+                 ((uint32)pd[2] << 16u) | ((uint32)pd[3] << 24u);
+        Debug_Printf("  PD_STATUS 0x1008  : 0x%08X  DFP=%u source=%u contract=%u EMCA=%u\r\n",
+                     (unsigned)pdWord,
+                     (unsigned)((pdWord & HPI_PD_DATA_ROLE_DFP) != 0u),
+                     (unsigned)((pdWord & HPI_PD_POWER_ROLE_SOURCE) != 0u),
+                     (unsigned)((pdWord & HPI_PD_CONTRACT_EXISTS) != 0u),
+                     (unsigned)((pdWord & HPI_PD_EMCA_PRESENT) != 0u));
+    }
+
+    st = Cypd_HpiRead(devIdx, HPI_REG_BUS_VOLTAGE, vbus, 2u);
+    if (st == CYPD_OK)
+    {
+        vbusRaw = (uint16)(((uint16)vbus[1] << 8u) | (uint16)vbus[0]);
+        Debug_Printf("  BUS_VOLTAGE 0x100D: raw %u (x100 mV = %u mV)\r\n",
+                     (unsigned)vbusRaw, (unsigned)vbusRaw * 100u);
+    }
+
+    Debug_Printf("  manager state     : %s\r\n",
+                 prv_PortStateStr(UsbPdManager_GetPortState(devIdx)));
+}
+
+static void prv_CmdUsbPdDump(void)
 {
     uint8 i;
+
+    Debug_Print("[USBPD DUMP] read-only: does not acknowledge or consume any message\r\n");
+
+    if ((CYPD_DEVICES[0].name != NULL_PTR) && (CYPD_DEVICES[1].name != NULL_PTR) &&
+        (CYPD_DEVICES[0].intPin.portIdx == CYPD_DEVICES[1].intPin.portIdx) &&
+        (CYPD_DEVICES[0].intPin.pinIdx  == CYPD_DEVICES[1].intPin.pinIdx))
+    {
+        Debug_Printf("  NOTE: %s and %s share one INT# pin (P%u.%u)\r\n",
+                     CYPD_DEVICES[0].name, CYPD_DEVICES[1].name,
+                     (unsigned)CYPD_DEVICES[0].intPin.portIdx,
+                     (unsigned)CYPD_DEVICES[0].intPin.pinIdx);
+    }
+
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        if (CYPD_DEVICES[i].name == NULL_PTR)
+        {
+            continue;   /* controller not configured on this topology */
+        }
+        prv_UsbPdDumpDevice(i);
+    }
+}
+
+static void prv_CmdUsbPd(const char *args)
+{
+    uint8 i;
+
+    args = prv_SkipSpaces(args);
+    if (prv_StrEq(args, "reinit"))
+    {
+        uint8 present = UsbPdManager_Reinit();
+        Debug_Printf("  usbpd reinit: %u/%u controller(s) present\r\n",
+                     (unsigned)present, (unsigned)CYPD_DEVICE_COUNT);
+        return;
+    }
+    if (prv_StrEq(args, "dump"))
+    {
+        prv_CmdUsbPdDump();
+        return;
+    }
+    if (prv_StrEq(args, "int"))
+    {
+        UsbPd_IntrStats_t s;
+        UsbPdManager_GetIntrStats(&s);
+        Debug_Print("[USBPD INT] ERU interrupt path (Phase 2)\r\n");
+        Debug_Printf("  PD ERU edges       : %u\r\n", (unsigned)s.edgeCount);
+        Debug_Printf("  last INTR latency  : %u us\r\n", (unsigned)s.lastLatencyUs);
+        Debug_Printf("  max  INTR latency  : %u us\r\n", (unsigned)s.maxLatencyUs);
+        Debug_Printf("  edge flag pending  : %s\r\n", s.flagPending ? "yes" : "no");
+        Debug_Printf("  fast cadence (busy): %s\r\n",
+                     s.busy ? "yes (5 ms)" : "no (50 ms)");
+        Debug_Printf("  P10.7 PD ALERT#    : %s\r\n",
+                     prv_ReadPin(&PIN_USBC_PD_ALERT_L) ? "high (idle)"
+                                                       : "low (asserted)");
+        Debug_Printf("  P10.8 USBC_PD_INT  : %s\r\n", s.apuIntLevel ? "high" : "low");
+        Debug_Printf("  P15.5 APU ready    : %s\r\n", s.apuReady ? "yes" : "no");
+        return;
+    }
+    {
+        /* usbpd e0 [port]        : inject a 0xE0 with a canned payload (logic test)
+         * usbpd e0 live [port]   : run the REAL PD payload through the machine   */
+        const char *p = prv_StartsWith(args, "e0");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            uint8 port = 0u;
+            const char *liveRest;
+            boolean live = FALSE;
+            p = prv_SkipSpaces(p);
+            liveRest = prv_StartsWith(p, "live");
+            if ((liveRest != NULL_PTR) && ((*liveRest == ' ') || (*liveRest == '\0')))
+            {
+                live = TRUE;
+                p = prv_SkipSpaces(liveRest);
+            }
+            if (*p != '\0') { port = (uint8)prv_Atoi(p); }
+            if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+
+            if (live)
+            {
+                Debug_Printf("  usbpd e0 live: reading real payload on port %u\r\n",
+                             (unsigned)port);
+                UsbPd_Handoff_RunLive(port);
+            }
+            else
+            {
+                uint8 payload[USBPD_HOF_PAYLOAD_LEN];
+                payload[0] = port;      /* Index   */
+                payload[1] = 0x01u;     /* Mode = DP (example) */
+                payload[2] = 0x00u;
+                payload[3] = 0x00u;
+                payload[4] = 0x00u;
+                Debug_Printf("  usbpd e0: injecting canned 0xE0 on port %u\r\n",
+                             (unsigned)port);
+                UsbPd_Handoff_InjectRequest(port, payload);
+            }
+            return;
+        }
+    }
+    {
+        /* usbpd capture [port] : read-only rich snapshot of the hand-off context. */
+        const char *p = prv_StartsWith(args, "capture");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            uint8 port = 0u;
+            p = prv_SkipSpaces(p);
+            if (*p != '\0') { port = (uint8)prv_Atoi(p); }
+            if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+            UsbPd_Handoff_Capture(port);
+            return;
+        }
+    }
+    {
+        /* usbpd apu complete|timeout [ms] : configure the APU stub. */
+        const char *p = prv_StartsWith(args, "apu");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            const char *q;
+            UsbPd_ApuStubMode_t mode;
+            p = prv_SkipSpaces(p);
+            if ((q = prv_StartsWith(p, "complete")) != NULL_PTR)
+            {
+                mode = USBPD_APU_STUB_COMPLETE;
+            }
+            else if ((q = prv_StartsWith(p, "timeout")) != NULL_PTR)
+            {
+                mode = USBPD_APU_STUB_TIMEOUT;
+            }
+            else
+            {
+                Debug_Print("  usage: usbpd apu complete|timeout [ms]\r\n");
+                return;
+            }
+            q = prv_SkipSpaces(q);
+            {
+                uint32 ms = (*q != '\0') ? prv_Atoi(q)
+                                         : UsbPd_Handoff_GetApuDelayMs();
+                UsbPd_Handoff_SetApuStub(mode, ms);
+            }
+            return;
+        }
+    }
+    {
+        /* usbpd crossbar [0|1] : force the crossbar-ready half of the gate
+         * (C8). With no arg, just print the current readiness. */
+        const char *p = prv_StartsWith(args, "crossbar");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            p = prv_SkipSpaces(p);
+            if (*p != '\0')
+            {
+                UsbPdManager_SetCrossbarReady((boolean)(prv_Atoi(p) != 0));
+            }
+            Debug_Printf("  readiness gate: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
+                         (unsigned)UsbPdManager_IsApuReady(),
+                         (unsigned)UsbPdManager_IsApuCrossbarReady(),
+                         (unsigned)UsbPdManager_IsApuReadyForWrite());
+            return;
+        }
+    }
+    {
+        /* usbpd reconcile [port] : re-read Busy+payload and service any stale
+         * outstanding request (C1/C6 manual trigger). */
+        const char *p = prv_StartsWith(args, "reconcile");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            p = prv_SkipSpaces(p);
+            if (*p != '\0')
+            {
+                uint8 port = (uint8)prv_Atoi(p);
+                if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+                UsbPd_Handoff_Reconcile(port);
+            }
+            else
+            {
+                UsbPd_Handoff_StartupReconcile();
+            }
+            return;
+        }
+    }
+    if (prv_StrEq(args, "handoff"))
+    {
+        Debug_Printf("[USBPD HANDOFF] APU stub: mode=%s delay=%u ms\r\n",
+                     (UsbPd_Handoff_GetApuMode() == USBPD_APU_STUB_COMPLETE)
+                         ? "complete" : "timeout",
+                     (unsigned)UsbPd_Handoff_GetApuDelayMs());
+        Debug_Printf("  readiness gate: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
+                     (unsigned)UsbPdManager_IsApuReady(),
+                     (unsigned)UsbPdManager_IsApuCrossbarReady(),
+                     (unsigned)UsbPdManager_IsApuReadyForWrite());
+        for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+        {
+            UsbPd_HofStatus_t hs;
+            static const char *nm[] = { "IDLE", "PENDING", "APU_BUSY",
+                                        "RECOVERING", "DONE" };
+            UsbPd_Handoff_GetStatus(i, &hs);
+            Debug_Printf("  Port %u: %-10s req=%u done=%u to=%u busy=%u "
+                         "payload=%02X %02X %02X %02X %02X (%u ms)\r\n",
+                         (unsigned)i,
+                         (hs.state <= USBPD_HOF_DONE) ? nm[hs.state] : "?",
+                         (unsigned)hs.requests, (unsigned)hs.completions,
+                         (unsigned)hs.timeouts, (unsigned)hs.busy,
+                         hs.payload[0], hs.payload[1], hs.payload[2],
+                         hs.payload[3], hs.payload[4], (unsigned)hs.elapsedMs);
+        }
+        return;
+    }
+
     for (i = 0u; i < 2u; i++)
     {
-        UsbPd_PortState_t st = UsbPdManager_GetPortState(i);
-        const char *stStr;
-        switch (st)
-        {
-            case USBPD_PORT_ATTACHED:  stStr = "ATTACHED"; break;
-            case USBPD_PORT_CONTRACT:  stStr = "CONTRACT"; break;
-            default:                   stStr = "DETACHED"; break;
-        }
-        Debug_Printf("  Port %u: %s\r\n", (unsigned)i, stStr);
+        Debug_Printf("  Port %u: %s\r\n", (unsigned)i,
+                     prv_PortStateStr(UsbPdManager_GetPortState(i)));
     }
 }
 
@@ -584,9 +933,55 @@ static void prv_CmdI2cScan(const char *args)
 
 static void prv_CmdI2cStat(void)
 {
+    uint8 b;
     Debug_Printf("[I2C] BUSSTAT bus0=%u bus1=%u\r\n",
                  (unsigned)I2cMaster_GetRawBusStatus(0u),
                  (unsigned)I2cMaster_GetRawBusStatus(1u));
+    for (b = 0u; b < 2u; b++)
+    {
+        uint32 to = 0u, longest = 0u, xfers = 0u, cfg = 0u;
+        I2cMaster_GetStats(b, &to, &longest, &xfers, &cfg);
+        Debug_Printf("  bus%u (%s): timeouts=%u longestWait=%u ms xfers=%u "
+                     "xferTimeout=%u ms\r\n",
+                     (unsigned)b, (b == 0u) ? "CYPD/HPI" : "APML",
+                     (unsigned)to, (unsigned)longest, (unsigned)xfers,
+                     (unsigned)cfg);
+    }
+    Debug_Print("  ('i2ctmo <bus> <ms>' to adjust, 'i2cstat clear' via reset)\r\n");
+}
+
+/* usbpd/i2c: adjust a bus transfer timeout or clear its counters (C4).
+ *   i2ctmo <bus> <ms>   set per-transfer timeout (bus 0=CYPD/HPI, 1=APML)
+ *   i2ctmo <bus> clear  reset that bus's counters                        */
+static void prv_CmdI2cTmo(const char *args)
+{
+    const char *a = prv_SkipSpaces(args);
+    uint8 bus;
+    if (*a == '\0')
+    {
+        Debug_Print("  usage: i2ctmo <bus 0|1> <ms | clear>\r\n");
+        return;
+    }
+    bus = (uint8)prv_Atoi(a);
+    if (bus > 1u) { Debug_Print("  bus must be 0 or 1\r\n"); return; }
+    while ((*a != ' ') && (*a != '\0')) { a++; }
+    a = prv_SkipSpaces(a);
+    if (prv_StartsWith(a, "clear") != NULL_PTR)
+    {
+        I2cMaster_ResetStats(bus);
+        Debug_Printf("  bus%u counters cleared\r\n", (unsigned)bus);
+    }
+    else if (*a != '\0')
+    {
+        uint32 ms = (uint32)prv_Atoi(a);
+        I2cMaster_SetXferTimeoutMs(bus, ms);
+        Debug_Printf("  bus%u xferTimeout set\r\n", (unsigned)bus);
+    }
+    else
+    {
+        Debug_Print("  usage: i2ctmo <bus 0|1> <ms | clear>\r\n");
+    }
+    prv_CmdI2cStat();
 }
 
 /* In DebugCli.c: */
@@ -821,7 +1216,7 @@ static void prv_CmdI2cId(const char *args)
     if (*a == '\0') { Debug_Print("[I2C] usage: i2cid <hex addr, e.g. 54>\r\n"); return; }
     addr = (uint8)prv_AtoiHex(a);                       /* see below */
 
-    st = I2cMaster_ReadReg16_Bus(0u, addr, CYPD_REG_SILICON_ID, buf, 2u);
+    st = I2cMaster_ReadReg16_Bus(0u, addr, HPI_REG_SILICON_ID, buf, 2u);
     if (st == I2C_OK)
         Debug_Printf("[I2C] 0x%02X: SILICON_ID=0x%02X%02X\r\n",
                      (unsigned)addr, (unsigned)buf[1], (unsigned)buf[0]);
@@ -829,10 +1224,14 @@ static void prv_CmdI2cId(const char *args)
         Debug_Printf("[I2C] 0x%02X: SILICON_ID read failed (%u) — not HPI?\r\n",
                      (unsigned)addr, (unsigned)st);
 
-    st = I2cMaster_ReadReg16_Bus(0u, addr, CYPD_REG_DEVICE_MODE, buf, 2u);
+    st = I2cMaster_ReadReg16_Bus(0u, addr, HPI_REG_DEVICE_MODE, buf, 2u);
     if (st == I2C_OK)
-        Debug_Printf("[I2C] 0x%02X: DEVICE_MODE=0x%02X%02X\r\n",
-                     (unsigned)addr, (unsigned)buf[1], (unsigned)buf[0]);
+    {
+        uint16 mode = (uint16)(((uint16)buf[1] << 8u) | (uint16)buf[0]);
+        Cypd_FwImage_t img = Cypd_DecodeImage(mode);
+        Debug_Printf("[I2C] 0x%02X: DEVICE_MODE=0x%04X (running %s)\r\n",
+                     (unsigned)addr, (unsigned)mode, Cypd_ImageName(img));
+    }
 }
 
 static uint32 prv_HexToU32(const char *s)
@@ -916,8 +1315,8 @@ static void prv_CmdPin(void)
                      (unsigned)apmlHi,
                      (apmlHi == 10u) ? "(pulled up)" :
                      (apmlHi == 0u)  ? "(solid low)" : "(UNSTABLE - floating!)");
-        Debug_Printf("[PIN] USBC_PD_INT (10.8) %u\r\n",
-                     (unsigned)prv_ReadPin(&PIN_USBC_PD_INT_TO_APU));
+        Debug_Printf("[PIN] USBC_PD_INT (10.8, in) %u\r\n",
+                     (unsigned)prv_ReadPin(&PIN_USBC_PD_INT));
     }
 }
 
@@ -1853,6 +2252,8 @@ static void prv_Dispatch(const char *cmd)
 
     else if (prv_StrEq(cmd, "i2cstat"))
         prv_CmdI2cStat();
+    else if (prv_StrEq(cmd, "i2ctmo"))
+        prv_CmdI2cTmo(args);
     else if (((args = prv_StartsWith(cmd, "i2creset")) != NULL_PTR) && ((*args == ' ') || (*args == '\0')))
         prv_CmdI2cReset(args);
     else if (((args = prv_StartsWith(cmd, "sysmon")) != NULL_PTR) && ((*args == ' ') || (*args == '\0')))
@@ -1881,8 +2282,8 @@ static void prv_Dispatch(const char *cmd)
         SelfTest_UsbPdTopology();
     else if (prv_StrEq(args, "usbpd_edge"))
         SelfTest_UsbPdEdgeCases();
-    else if (prv_StrEq(cmd, "usbpd"))
-        prv_CmdUsbPd();
+    else if (((args = prv_StartsWith(cmd, "usbpd")) != NULL_PTR) && ((*args == ' ') || (*args == '\0')))
+        prv_CmdUsbPd(args);
     else if (prv_StrEq(cmd, "temp"))
         prv_CmdTemp();
     else if (((args = prv_StartsWith(cmd, "autoboot")) != NULL_PTR) && ((*args == ' ') || (*args == '\0')))   /* ADD */

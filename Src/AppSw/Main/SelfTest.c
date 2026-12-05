@@ -23,6 +23,7 @@
 #include "UsbPd_Hpi.h"
 #include "UsbPd_Manager.h"
 #include "UsbPd_Hpd.h"
+#include "UsbPd_Handoff.h"
 #include "UsbPd_Cfg.h"
 #include "Platform_Cfg.h"
 
@@ -1693,6 +1694,7 @@ uint32 SelfTest_RunAll(void)
     RUN_TEST("TOPO",      SelfTest_UsbPdTopology);
     RUN_TEST("USBPD_EDGE", SelfTest_UsbPdEdgeCases);
     RUN_TEST("USBPD_LIVE",  SelfTest_UsbPdLive);
+    RUN_TEST("HANDOFF",     SelfTest_UsbPdHandoff);
  
 #undef RUN_TEST
  
@@ -1742,6 +1744,72 @@ uint32 SelfTest_UsbPdCfg(void)
 }
 
 
+/*
+ * Phase 3: exercise the 0xE0 PD-to-EC hand-off state machine against the APU
+ * stub, with zero stub delay so the request completes within this call.
+ *
+ * This is a bench self-test: it injects synthetic requests (testBypass path,
+ * no I2C) and steps UsbPd_Handoff_Run() by hand, so it must not be run while
+ * live PD traffic is driving the same per-port records.
+ *
+ *   1. Stub = COMPLETE, delay 0: inject -> Run -> expect IDLE, completions+1.
+ *   2. Stub = TIMEOUT,  delay 0: inject -> Run -> expect IDLE, timeouts+1.
+ */
+uint32 SelfTest_UsbPdHandoff(void)
+{
+    uint32 err = 0u;
+    uint8  i;
+    UsbPd_HofStatus_t before;
+    UsbPd_HofStatus_t after;
+    uint8  pl[USBPD_HOF_PAYLOAD_LEN] = { 0u, 0x01u, 0x00u, 0x00u, 0x00u };
+
+    Debug_Print("[TEST:HOF] 0xE0 hand-off state machine (APU stubbed)...\r\n");
+
+    /* --- Completion path --- */
+    UsbPd_Handoff_GetStatus(0u, &before);
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_COMPLETE, 0u);
+    UsbPd_Handoff_InjectRequest(0u, pl);
+    for (i = 0u; i < 4u; i++) { UsbPd_Handoff_Run(); }
+    UsbPd_Handoff_GetStatus(0u, &after);
+    if (after.state != USBPD_HOF_IDLE)
+    {
+        err++;
+        Debug_Printf("    FAIL complete: state=%u (want IDLE)\r\n",
+                     (unsigned)after.state);
+    }
+    if (after.completions != (before.completions + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: completion not counted\r\n");
+    }
+
+    /* --- Timeout path --- */
+    UsbPd_Handoff_GetStatus(0u, &before);
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_TIMEOUT, 0u);
+    UsbPd_Handoff_InjectRequest(0u, pl);
+    for (i = 0u; i < 4u; i++) { UsbPd_Handoff_Run(); }
+    UsbPd_Handoff_GetStatus(0u, &after);
+    if (after.state != USBPD_HOF_IDLE)
+    {
+        err++;
+        Debug_Printf("    FAIL timeout: state=%u (want IDLE)\r\n",
+                     (unsigned)after.state);
+    }
+    if (after.timeouts != (before.timeouts + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: timeout not counted\r\n");
+    }
+
+    /* Restore the default stub (complete, 20 ms) so later tests/live use
+     * the normal behaviour. */
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_COMPLETE, 20u);
+
+    Debug_Printf("[TEST:HOF] %s\r\n", prv_Result(err));
+    return err;
+}
+
+
 
 
 /* ================================================================== */
@@ -1776,6 +1844,8 @@ void SelfTest_CliDispatch(const char *args)
         SelfTest_UsbPdCfg();
     else if (prv_StrEq(args, "usbpd_live"))
         SelfTest_UsbPdLive();
+    else if (prv_StrEq(args, "handoff"))
+        SelfTest_UsbPdHandoff();
     else
-        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fwup|fusa-alert|fusa-alive]\r\n");
+        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|handoff|fwup|fusa-alert|fusa-alive]\r\n");
 }
