@@ -22,6 +22,7 @@
 #include "SysMonitor.h"
 #include "UsbPd_Manager.h"
 #include "UsbPd_Handoff.h"
+#include "UsbPd_Hpd.h"
 #include "UsbPd_ApuIf.h"
 #include "Platform_PinCfg.h"
 #include "FwUpdate.h"
@@ -204,6 +205,7 @@ static void prv_CmdHelp(void)
         "              'usbpd apply <port> <mode> [flip]' drive the APU,\r\n"
         "              'usbpd crossbar [auto|0|1]' show/force Crossbar-Ready,\r\n"
         "              'usbpd reconcile [port]' re-read Busy and service it,\r\n"
+        "              'usbpd hpd' virtual HPD gates, levels and counters,\r\n"
         "              'usbpd handoff' hand-off status)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
@@ -661,6 +663,29 @@ static void prv_CmdUsbPd(const char *args)
     if (prv_StrEq(args, "dump"))
     {
         prv_CmdUsbPdDump();
+        return;
+    }
+    if (prv_StrEq(args, "hpd"))
+    {
+        static const char *const evName[] = { "none", "HIGH(0xE1)", "LOW", "IRQ(0xE3)" };
+        UsbPd_HpdStatus_t h;
+        for (i = 0u; i < 2u; i++)
+        {
+            UsbPd_Hpd_GetStatus(i, &h);
+            Debug_Printf("[HPD] port %u (%s): pin=%s  PD wants=%s  gates: crossbar-DP=%u "
+                         "SoC-on=%u\r\n", (unsigned)i, (i == 0u) ? "DP2_HPD P13.0" : "DP3_HPD P13.3",
+                         h.pinLevel ? "HIGH" : "low", h.pdLevel ? "HIGH" : "low",
+                         (unsigned)h.crossbarDp, (unsigned)h.socOn);
+            Debug_Printf("  last PD event %s at %u ms; raises %u (deferred %u, last delay %u ms), "
+                         "lowers %u\r\n",
+                         evName[((unsigned)h.lastEvent < 4u) ? (unsigned)h.lastEvent : 0u],
+                         (unsigned)h.lastEventMs, (unsigned)h.raises,
+                         (unsigned)h.deferredRaises, (unsigned)h.lastRaiseDelayMs,
+                         (unsigned)h.lowers);
+            Debug_Printf("  IRQ: queued %u, sent %u, absorbed while low %u, dropped %u\r\n",
+                         (unsigned)h.irqQueued, (unsigned)h.irqSent,
+                         (unsigned)h.irqAbsorbed, (unsigned)h.irqDropped);
+        }
         return;
     }
     if (prv_StrEq(args, "int reset"))

@@ -19,6 +19,7 @@
 #include "Cypd6129_Drv.h"
 #include "UsbPd_HpiRegs.h"
 #include "UsbPd_Manager.h"
+#include "UsbPd_Hpd.h"
 #include "Stm_Timer.h"
 #include "Uart_Debug.h"
 #include "NvLog.h"
@@ -452,6 +453,15 @@ static prv_Plan_t prv_PlanCommand(uint8 devIdx)
 
 static void prv_AttemptFailed(uint8 devIdx, uint8 result, const char *why);
 
+/* Record the APU mode and open or close the HPD crossbar gate with it: HPD
+ * may be high only while the crossbar is confirmed in a DP mode. */
+static void prv_SetLastMode(uint8 devIdx, uint8 mode)
+{
+    s_hof[devIdx].lastMode = mode;
+    UsbPd_Hpd_SetCrossbarDp(devIdx, (boolean)((mode == APU_MODE_DP4) ||
+                                              (mode == APU_MODE_USB3_DP2)));
+}
+
 static void prv_Dispatch(uint8 devIdx)
 {
     UsbPd_HofPort_t *h = &s_hof[devIdx];
@@ -502,6 +512,9 @@ static void prv_Dispatch(uint8 devIdx)
         prv_ServiceIdleInt();
     }
 
+    /* The crossbar is about to change: HPD goes low before the write and
+     * rises again only after Command Complete in a DP mode. */
+    UsbPd_Hpd_SetCrossbarDp(devIdx, FALSE);
     if (UsbPd_ApuIf_WriteType1(devIdx, h->cmd) != I2C_OK)
     {
         prv_AttemptFailed(devIdx, HPI_APU_RESULT_NAK, "Type-1 write NAK/error");
@@ -527,7 +540,7 @@ static void prv_AttemptFailed(uint8 devIdx, uint8 result, const char *why)
     {
         /* The APU may have taken part of the command: its state is unknown,
          * so the next command goes through Safe first. */
-        h->lastMode = APU_MODE_UNKNOWN;
+        prv_SetLastMode(devIdx, APU_MODE_UNKNOWN);
     }
     Debug_Printf("[HOF %s] attempt %u/%u failed: %s (%s)\r\n", name,
                  (unsigned)h->attempt, (unsigned)s_cfg.attempts, why,
@@ -565,7 +578,7 @@ static void prv_CommandDone(uint8 devIdx)
     prv_ReleaseApu(devIdx);
     if (!prv_UseStub(devIdx))
     {
-        h->lastMode = mode;
+        prv_SetLastMode(devIdx, mode);
         memcpy(h->lastCmd, h->cmd, USBPD_HOF_PAYLOAD_LEN);
         prv_RecordTiming(mode, took);
     }
@@ -781,7 +794,7 @@ static void prv_Step(uint8 devIdx)
                          (unsigned)s_cfg.watchdogMs, UsbPd_Handoff_StateName(h->state));
             if ((h->state == USBPD_HOF_APU_BUSY) && !prv_UseStub(devIdx))
             {
-                h->lastMode        = APU_MODE_UNKNOWN;
+                prv_SetLastMode(devIdx, APU_MODE_UNKNOWN);
                 s_apuQuiet         = TRUE;
                 s_apuQuietUntilMs  = h->tCmdMs + s_cfg.attemptTimeoutMs;
             }
@@ -1193,7 +1206,7 @@ void UsbPd_Handoff_OnApuReady(boolean ready)
     {
         /* The crossbar may have been reset or kept its last state; treat it
          * as unknown so the next command goes through Safe. */
-        s_hof[i].lastMode = APU_MODE_UNKNOWN;
+        prv_SetLastMode(i, APU_MODE_UNKNOWN);
         if (ready)
         {
             s_hof[i].replayPending = TRUE;
@@ -1209,6 +1222,16 @@ void UsbPd_Handoff_OnS0Entry(void)
 {
     Debug_Print("[HOF] S0 entry: re-reading PD state\r\n");
     UsbPd_Handoff_OnApuReady(TRUE);
+}
+
+void UsbPd_Handoff_ResyncHpd(void)
+{
+    uint8 i;
+
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        prv_SetLastMode(i, s_hof[i].lastMode);
+    }
 }
 
 void UsbPd_Handoff_Reconcile(uint8 devIdx)
@@ -1416,6 +1439,7 @@ void UsbPd_Handoff_OnDetach(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_OnPdReset(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_OnApuReady(boolean ready) { (void)ready; }
 void UsbPd_Handoff_OnS0Entry(void) { }
+void UsbPd_Handoff_ResyncHpd(void) { }
 void UsbPd_Handoff_Run(void) { }
 boolean UsbPd_Handoff_IsActive(void) { return FALSE; }
 void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5) { (void)devIdx; (void)payload5; }

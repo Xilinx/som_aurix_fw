@@ -136,6 +136,15 @@ void UsbPdManager_SetCrossbarForce(uint8 value);
  */
 void UsbPdManager_OnS0Entry(void);
 
+/**
+ * @brief The system left S0 (called by the CPU3 loop on the transition):
+ *        both HPD pins go low and the APU mode is treated as unknown.
+ */
+void UsbPdManager_OnS0Exit(void);
+
+/** @brief Re-apply the HPD gates from the live S0 / P15.5 / APU-mode state. */
+void UsbPdManager_ResyncHpd(void);
+
 /** Diagnostics snapshot for the 'usbpd int' CLI command. */
 typedef struct
 {

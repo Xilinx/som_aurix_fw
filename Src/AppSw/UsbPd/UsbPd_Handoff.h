@@ -123,6 +123,9 @@ void UsbPd_Handoff_OnApuReady(boolean ready);
 /** @brief System entered S0: re-read every port and re-apply desired state. */
 void UsbPd_Handoff_OnS0Entry(void);
 
+/** @brief Re-open/close each port's HPD crossbar gate from the last APU mode. */
+void UsbPd_Handoff_ResyncHpd(void);
+
 /**
  * @brief Advance the state machines. Call once per USB-PD service pass
  *        (from UsbPdManager_Run()).

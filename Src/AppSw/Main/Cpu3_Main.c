@@ -91,6 +91,10 @@ void core3_main(void)
         }
         else
         {
+            if (wasOn)
+            {
+                UsbPdManager_OnS0Exit();
+            }
             wasOn = FALSE;
         }
 

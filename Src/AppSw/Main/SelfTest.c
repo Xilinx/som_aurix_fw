@@ -1119,103 +1119,81 @@ uint32 SelfTest_UsbPd(void)
     return err;
 }
 
+#define HPD_CHECK(cond, msg) \
+    do { if (!(cond)) { err++; Debug_Print("    FAIL: " msg "\r\n"); } \
+         else { Debug_Print("    OK  : " msg "\r\n"); } } while (0)
+
+/* Drives the real HPD pins: a live DP link on either port will blink.
+ * The PD's desired level is cleared; the gates are re-synced at the end. */
 uint32 SelfTest_UsbPdHpd(void)
 {
     uint32 err = 0u;
+    UsbPd_HpdStatus_t st;
 
-    Debug_Print("[TEST:HPD] HPD state machine tests...\r\n");
+    Debug_Print("[TEST:HPD] gated virtual-HPD tests...\r\n");
 
     UsbPd_Hpd_Init();
 
-    /* Scenario 1: HIGH → verify level */
+    /* Gates closed: a PD request is stored but the pin stays low. */
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_HIGH);
-    if (!UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 not HIGH after HPD_EVENT_HIGH\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 1: HIGH assert OK\r\n");
-    }
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "0xE1 with gates closed keeps HPD low");
 
-    /* Scenario 2: IRQ pulse — level should drop, then recover after Run */
+    UsbPd_Hpd_SetSocOn(TRUE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "SoC on but crossbar not in DP keeps HPD low");
+
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK(UsbPd_Hpd_GetLevel(0u) && (st.deferredRaises == 1u),
+              "deferred raise once the crossbar is confirmed in DP");
+
+    /* Each IRQ is its own pulse; the first goes out at once. */
+    Stm_DelayMs(3u);
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        /* Level is still high — IRQ didn't pull it low.
-         * The GPIO was pulled low but GetLevel reads the state flag.
-         * Check if irqPending is set instead. */
-        Debug_Print("    Scenario 2: IRQ pulse started\r\n");
-    }
-
-    /* Simulate 3ms passing, then Run should complete the pulse */
+    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK((st.irqSent == 1u) && (st.irqQueued == 1u), "two IRQs: one sent, one queued");
     Stm_DelayMs(3u);
     UsbPd_Hpd_Run();
-    if (!UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: HPD not restored after IRQ pulse\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 2: IRQ pulse + recovery OK\r\n");
-    }
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK((st.irqSent == 2u) && (st.irqQueued == 0u) && UsbPd_Hpd_GetLevel(0u),
+              "second IRQ sent on the next pass, HPD high again");
 
-    /* Scenario 3: LOW → verify deassert */
-    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_LOW);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 still HIGH after HPD_EVENT_LOW\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 3: LOW deassert OK\r\n");
-    }
+    /* Any new APU write closes the crossbar gate at once. */
+    UsbPd_Hpd_SetCrossbarDp(0u, FALSE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "crossbar leaves DP: HPD low at once");
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    HPD_CHECK(UsbPd_Hpd_GetLevel(0u), "back in DP with PD still high: HPD high");
 
-    /* Scenario 4: IRQ while LOW — should be ignored per DP spec */
+    /* IRQ while low is absorbed, not raised. */
+    UsbPd_Hpd_SetSocOn(FALSE);
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: IRQ while LOW raised the level\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 4: IRQ while LOW ignored OK\r\n");
-    }
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u) && (st.irqAbsorbed == 1u),
+              "SoC off: HPD low, IRQ absorbed");
+    UsbPd_Hpd_SetSocOn(TRUE);
 
-    /* Scenario 5: Port independence — port 1 unaffected by port 0 */
+    /* 0xE2 lowers immediately; a later gate change does not raise. */
+    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_LOW);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "0xE2 lowers HPD");
+    UsbPd_Hpd_SetCrossbarDp(0u, FALSE);
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "gate change with PD low does not raise");
+
+    /* Port independence. */
+    UsbPd_Hpd_SetCrossbarDp(1u, TRUE);
     UsbPd_Hpd_ProcessEvent(1u, HPD_EVENT_HIGH);
-    if (!UsbPd_Hpd_GetLevel(1u))
-    {
-        err++;
-        Debug_Print("    FAIL: port1 not HIGH\r\n");
-    }
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 raised by port1 event\r\n");
-    }
-    if (err == 0u)
-        Debug_Print("    Scenario 5: Port independence OK\r\n");
+    HPD_CHECK(UsbPd_Hpd_GetLevel(1u) && !UsbPd_Hpd_GetLevel(0u), "port 1 independent of port 0");
 
-    /* Scenario 6: DeassertAll */
     UsbPd_Hpd_DeassertAll();
-    if (UsbPd_Hpd_GetLevel(0u) || UsbPd_Hpd_GetLevel(1u))
-    {
-        err++;
-        Debug_Print("    FAIL: DeassertAll didn't clear both\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 6: DeassertAll OK\r\n");
-    }
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u) && !UsbPd_Hpd_GetLevel(1u), "DeassertAll lowers both");
+
+    UsbPd_Hpd_Init();
+    UsbPdManager_ResyncHpd();
 
     Debug_Printf("[TEST:HPD] %s (%u errors)\r\n", prv_Result(err), (unsigned)err);
     return err;
 }
+#undef HPD_CHECK
 
 /* ================================================================== */
 /*  TEST: Config topology switching                                   */

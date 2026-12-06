@@ -50,6 +50,7 @@ static volatile uint64    s_intrStampUs = 0u;
 static uint32             s_lastLatencyUs = 0u;
 static uint32             s_maxLatencyUs  = 0u;
 static uint8              s_busyHold    = 0u;      /* fast-cadence countdown */
+static boolean            s_inS0        = FALSE;   /* between OnS0Entry/Exit */
 static boolean            s_apuReady    = FALSE;   /* P15.5 high: APU out of reset */
 static boolean            s_apuReadyPrev = FALSE;
 static boolean            s_apuIntPrev   = FALSE;  /* P10.8 last level */
@@ -146,6 +147,7 @@ static void prv_UpdateApuSignals(void)
     {
         Debug_Printf("[USBPD] APU %s (P15.5 %s)\r\n", rst ? "ready" : "in reset",
                      rst ? "high" : "low");
+        UsbPd_Hpd_SetSocOn((boolean)(s_inS0 && rst));
         UsbPd_Handoff_OnApuReady(rst);
     }
     s_apuReadyPrev = rst;
@@ -290,13 +292,17 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
             UsbPd_Handoff_OnTimeout(devIdx);
             break;
 
-        /* HPD events stay decode-only until Phase 6. */
+        /* AMD virtual-HPD events: one event per interrupt, applied in order
+         * (no coalescing). UsbPd_Hpd gates the pin on the crossbar and S0. */
         case HPI_EVT_AMD_HPD_LOW_HIGH:
         case HPI_EVT_AMD_HPD_HIGH_LOW:
         case HPI_EVT_AMD_HPD_IRQ:
-            Debug_Printf("[USBPD %s] AMD HPD event %s (0x%02X), %u data byte(s)\r\n",
-                         name, Cypd_EventName(ev->code), ev->code,
-                         (unsigned)ev->dataLen);
+            Debug_Printf("[USBPD %s] AMD HPD event %s (0x%02X)\r\n",
+                         name, Cypd_EventName(ev->code), ev->code);
+            UsbPd_Hpd_ProcessEvent(devIdx,
+                (ev->code == HPI_EVT_AMD_HPD_LOW_HIGH) ? HPD_EVENT_HIGH :
+                (ev->code == HPI_EVT_AMD_HPD_HIGH_LOW) ? HPD_EVENT_LOW :
+                                                         HPD_EVENT_IRQ);
             break;
 
         default:
@@ -539,7 +545,7 @@ void UsbPdManager_Run(void)
      * a plug/unplug burst is drained promptly, then decay to the 50 ms idle
      * cadence. A still-asserted edge flag, or an open hand-off request, also
      * keeps us busy (a hand-off cannot run at the 50 ms idle rate). */
-    if (activity || s_intrFlag || UsbPd_Handoff_IsActive())
+    if (activity || s_intrFlag || UsbPd_Handoff_IsActive() || UsbPd_Hpd_IsBusy())
     {
         s_busyHold = USBPD_BUSY_HOLD_TICKS;
     }
@@ -665,7 +671,23 @@ void UsbPdManager_SetCrossbarForce(uint8 value)
 
 void UsbPdManager_OnS0Entry(void)
 {
+    s_inS0 = TRUE;
+    UsbPd_Hpd_SetSocOn(prv_PinHigh(&PIN_APU_RESET_IN_L));
     UsbPd_Handoff_OnS0Entry();
+}
+
+void UsbPdManager_OnS0Exit(void)
+{
+    s_inS0 = FALSE;
+    Debug_Print("[USBPD] S0 exit: HPD low, APU mode unknown\r\n");
+    UsbPd_Hpd_SetSocOn(FALSE);
+    UsbPd_Handoff_OnApuReady(FALSE);
+}
+
+void UsbPdManager_ResyncHpd(void)
+{
+    UsbPd_Hpd_SetSocOn((boolean)(s_inS0 && prv_PinHigh(&PIN_APU_RESET_IN_L)));
+    UsbPd_Handoff_ResyncHpd();
 }
 
 void UsbPdManager_ResetIntrStats(void)
@@ -717,6 +739,8 @@ boolean UsbPdManager_IsApuCrossbarReady(uint8 devIdx) { (void)devIdx; return FAL
 boolean UsbPdManager_IsApuReadyForWrite(uint8 devIdx) { (void)devIdx; return FALSE; }
 void    UsbPdManager_SetCrossbarForce(uint8 value) { (void)value; }
 void    UsbPdManager_OnS0Entry(void) { }
+void    UsbPdManager_OnS0Exit(void) { }
+void    UsbPdManager_ResyncHpd(void) { }
 void    UsbPdManager_ResetIntrStats(void) { }
 void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
