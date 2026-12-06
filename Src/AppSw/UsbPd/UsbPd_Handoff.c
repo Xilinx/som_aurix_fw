@@ -1,14 +1,20 @@
 /**
  * @file    UsbPd_Handoff.c
- * @brief   Phase 3: 0xE0 PD-to-EC hand-off state machine with the APU stubbed.
+ * @brief   0xE0 PD-to-EC hand-off state machine with the real APU I2C path.
  *
- * See UsbPd_Handoff.h for the design. In one line: on 0xE0 we read the PD's
- * 5-byte payload + busy from 0x1038/0x103D, run a per-port state machine
- * (IDLE -> PENDING -> APU_BUSY -> DONE / RECOVERING -> IDLE), dispatch to a
- * stubbed APU, and clear busy (0x103D = 0) on completion or recovery.
+ * See UsbPd_Handoff.h for the design. Per port:
+ *
+ *   IDLE -> PENDING --(P15.5 + Crossbar-Ready, APU free)--> APU_BUSY
+ *   APU_BUSY --(Type-3 status 01)--> next step (main write after Safe) or done
+ *   APU_BUSY --(status 10 / attempt timeout / NAK)--> RECOVERING -> PENDING
+ *   done: write result (0x103F) then clear Busy (0x103D) -> IDLE
+ *
+ * Only one APU command is in flight at a time across both ports, because
+ * USBC_PD_INT is shared by the APU targets.
  */
 
 #include "UsbPd_Handoff.h"
+#include "UsbPd_ApuIf.h"
 #include "UsbPd_Cfg.h"
 #include "Cypd6129_Drv.h"
 #include "UsbPd_HpiRegs.h"
@@ -20,12 +26,51 @@
 
 #if (USBPD_FEATURE_ENABLE == 1u)
 
-/* Safety bound: if a request never resolves (APU never ready, stub never
- * fires, PD never answers) force the timeout path after this long so a port
- * can never get stuck busy. */
-#ifndef USBPD_HOF_MAX_MS
-#define USBPD_HOF_MAX_MS        500u
+/* Attempts x per-attempt timeout must fit the 500 ms PD windows
+ * (tAttentionToDPConfigure, tEnterUSB) together with the PD and EC overhead.
+ * These defaults are placeholders until the APU configure time is measured
+ * ('usbpd apustat'); all four can be changed at run time ('usbpd apucfg'). */
+#ifndef USBPD_APU_ATTEMPTS
+#define USBPD_APU_ATTEMPTS          2u
 #endif
+#ifndef USBPD_APU_ATTEMPT_MS
+#define USBPD_APU_ATTEMPT_MS        200u
+#endif
+#ifndef USBPD_HOF_WATCHDOG_MS
+#define USBPD_HOF_WATCHDOG_MS       450u
+#endif
+#ifndef USBPD_HOF_READY_WAIT_MS
+#define USBPD_HOF_READY_WAIT_MS     100u
+#endif
+/* Type-5 poll while waiting for Command Complete, in case the shared
+ * USBC_PD_INT edge was consumed by another source. */
+#ifndef USBPD_APU_POLL_MS
+#define USBPD_APU_POLL_MS           10u
+#endif
+/* Readiness poll for a deferred re-apply (no PD is waiting on it). */
+#ifndef USBPD_APU_READY_POLL_MS
+#define USBPD_APU_READY_POLL_MS     50u
+#endif
+#ifndef USBPD_APU_RETRY_GAP_MS
+#define USBPD_APU_RETRY_GAP_MS      5u
+#endif
+/* Type-1 Index written for each PD port. The PD's byte 0 is replaced. */
+#ifndef USBPD_APU_INDEX_P0
+#define USBPD_APU_INDEX_P0          0x00u
+#endif
+#ifndef USBPD_APU_INDEX_P1
+#define USBPD_APU_INDEX_P1          0x00u
+#endif
+#ifndef USBPD_APU_PATH_DEFAULT
+#define USBPD_APU_PATH_DEFAULT      USBPD_APU_PATH_REAL
+#endif
+/* Guide 57239 5.1.3.5: USB 3.x <-> USB 3.x + DP via Safe must stay in Safe
+ * for less than 84 ms or the USB 3.x link drops to USB 2.0. */
+#define USBPD_SAFE_DWELL_LIMIT_MS   84u
+#define USBPD_APU_INT_SVC_MS        20u
+
+#define HOF_NO_OWNER                0xFFu
+#define HOF_STEP_LIMIT              8u
 
 /* ================================================================== */
 /*  State                                                             */
@@ -34,27 +79,69 @@
 typedef struct
 {
     UsbPd_HofState_t state;
-    uint8   payload[USBPD_HOF_PAYLOAD_LEN];
+    uint8   payload[USBPD_HOF_PAYLOAD_LEN];  /* desired state from the PD  */
+    uint8   cmd[USBPD_HOF_PAYLOAD_LEN];      /* command on the APU now     */
+    uint8   lastCmd[USBPD_HOF_PAYLOAD_LEN];  /* last command completed     */
+    uint8   nextPayload[USBPD_HOF_PAYLOAD_LEN];
+    uint8   nextBusy;
+    boolean nextValid;      /* newer 0xE0 arrived while a command was in flight */
     uint8   busy;
     uint8   attempt;
-    boolean testBypass;     /* injected request: bypass gate + skip busy I2C */
-    boolean heldNoted;      /* "held, APU not ready" logged once             */
-    uint32  tStartMs;       /* when the current request began                */
-    uint32  stubDeadlineMs; /* when the APU stub result is due               */
+    uint8   forcedResult;   /* reported even if the Safe step succeeds      */
+    uint8   lastResult;
+    uint8   lastMode;       /* APU_MODE_UNKNOWN until a command completes   */
+    boolean testBypass;     /* injected: stub, no gate, no PD writes        */
+    boolean pdOwned;        /* PD waits: write result + clear Busy at end   */
+    boolean pdTimedOut;     /* 0xC0 seen: re-check Busy before clearing it  */
+    boolean safeStep;       /* current command is the inserted Safe step    */
+    boolean safeDone;       /* Safe step of this attempt already completed  */
+    boolean safeOnly;       /* abort / stale / PD reset: go Safe and finish */
+    boolean abortReq;       /* detach: stop after the current attempt       */
+    boolean replayPending;  /* re-apply desired state once the APU is ready */
+    boolean heldNoted;
+    uint32  tStartMs;
+    uint32  tCmdMs;
+    uint32  tSafeDoneMs;
+    uint32  tPollMs;
+    uint32  tRetryMs;
+    uint32  tReplayPollMs;
+    uint32  stubDueMs;
     uint32  requests;
     uint32  completions;
     uint32  timeouts;
+    uint32  naks;
+    uint32  rejects;
+    uint32  apuOff;
+    uint32  aborts;
 } UsbPd_HofPort_t;
 
 static UsbPd_HofPort_t      s_hof[CYPD_DEVICE_COUNT];
+static uint8                s_apuOwner   = HOF_NO_OWNER;
+static UsbPd_ApuPath_t      s_path       = USBPD_APU_PATH_DEFAULT;
 static UsbPd_ApuStubMode_t  s_apuMode    = USBPD_APU_STUB_COMPLETE;
-static uint32               s_apuDelayMs = 20u;   /* default stub latency */
+static uint32               s_apuDelayMs = 20u;
+static UsbPd_HofCfg_t       s_cfg;
+static uint32               s_cfgLastMs[APU_MODE_MAX + 1u];
+static uint32               s_cfgMaxMs[APU_MODE_MAX + 1u];
+static uint32               s_cfgCount[APU_MODE_MAX + 1u];
+static uint32               s_lastIntSvcMs;
+/* After a watchdog expiry with a command on the APU, no new write until the
+ * abandoned command's own timeout has passed (avoids a Lost Command). */
+static boolean              s_apuQuiet;
+static uint32               s_apuQuietUntilMs;
+
+static const uint8 s_apuIndex[CYPD_DEVICE_COUNT] =
+{
+    USBPD_APU_INDEX_P0, USBPD_APU_INDEX_P1
+};
+
+static void prv_Step(uint8 devIdx);
 
 /* ================================================================== */
 /*  Helpers                                                           */
 /* ================================================================== */
 
-static const char *prv_StateName(UsbPd_HofState_t s)
+const char *UsbPd_Handoff_StateName(UsbPd_HofState_t s)
 {
     switch (s)
     {
@@ -67,183 +154,800 @@ static const char *prv_StateName(UsbPd_HofState_t s)
     }
 }
 
-/* Clear the PD's MUX-busy byte (0x103D = 0). For injected/test requests
- * there is no real PD payload, so the I2C write is skipped. */
-static void prv_ClearBusy(uint8 devIdx)
+const char *UsbPd_Handoff_ResultName(uint8 r)
 {
-    const char *name = CYPD_DEVICES[devIdx].name;
+    switch (r)
+    {
+        case HPI_APU_RESULT_OK:      return "OK";
+        case HPI_APU_RESULT_NAK:     return "NAK";
+        case HPI_APU_RESULT_TIMEOUT: return "TIMEOUT";
+        case HPI_APU_RESULT_REJECT:  return "REJECT";
+        case HPI_APU_RESULT_APU_OFF: return "APU_OFF";
+        default:                     return "?";
+    }
+}
+
+static const char *prv_ModeName(uint8 m)
+{
+    switch (m)
+    {
+        case APU_MODE_SAFE:      return "Safe";
+        case APU_MODE_USB3:      return "USB3";
+        case APU_MODE_DP4:       return "DP4";
+        case APU_MODE_USB3_DP2:  return "USB3+DP2";
+        case APU_MODE_USB4_TBT3: return "USB4/TBT3";
+        case APU_MODE_UNKNOWN:   return "unknown";
+        default:                 return "invalid";
+    }
+}
+
+static const char *prv_Name(uint8 devIdx)
+{
+    return CYPD_DEVICES[devIdx].name;
+}
+
+static boolean prv_Expired(uint32 now, uint32 since, uint32 ms)
+{
+    return (boolean)((now - since) >= ms);
+}
+
+static boolean prv_UseStub(uint8 devIdx)
+{
+    return (boolean)(s_hof[devIdx].testBypass || (s_path == USBPD_APU_PATH_STUB));
+}
+
+static uint8 prv_DesiredMode(uint8 devIdx)
+{
+    return s_hof[devIdx].safeOnly ? APU_MODE_SAFE
+                                  : (uint8)(s_hof[devIdx].payload[1] & APU_MODE_MASK);
+}
+
+static void prv_NvFault(uint8 devIdx, uint8 code)
+{
+    NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
+                   ((uint32)devIdx << 8u) | code);
+}
+
+static boolean prv_ReadUserRegs(uint8 devIdx, uint8 *buf6)
+{
+    Cypd_Status_t st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf6,
+                                    USBPD_HOF_PAYLOAD_LEN + 1u);
+    if (st != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s] USER_REGS 0x1038 read FAILED (err=%d)\r\n",
+                     prv_Name(devIdx), (int)st);
+        prv_NvFault(devIdx, 0x32u);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Result first, then Busy: the PD reads byte 7 when it sees Busy drop. */
+static void prv_ReportToPd(uint8 devIdx, uint8 result)
+{
+    const char *name = prv_Name(devIdx);
     uint8 zero = 0u;
-    Cypd_Status_t st;
 
     if (s_hof[devIdx].testBypass)
     {
-        Debug_Printf("[HOF %s] (injected) busy-clear skipped (no PD)\r\n", name);
+        Debug_Printf("[HOF %s] (injected) result %s, PD writes skipped\r\n",
+                     name, UsbPd_Handoff_ResultName(result));
         return;
     }
-
-    /* Anomaly path (C1): the request was serviced even though Busy read 0,
-     * so the PD never set Busy for it. We must not write a Busy we do not
-     * own - the payload was still applied, that is all that was needed. */
-    if (s_hof[devIdx].busy == 0u)
+    if (!s_hof[devIdx].pdOwned)
     {
-        Debug_Printf("[HOF %s] busy was 0 at request (anomaly) - payload applied, "
-                     "0x103D left untouched\r\n", name);
+        Debug_Printf("[HOF %s] result %s not reported: PD is not waiting "
+                     "(Busy not owned)\r\n", name, UsbPd_Handoff_ResultName(result));
         return;
     }
-
-    st = Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u);
-    if (st != CYPD_OK)
+    if (Cypd_HpiWrite(devIdx, HPI_REG_APU_RESULT, &result, 1u) != CYPD_OK)
     {
-        Debug_Printf("[HOF %s] busy-clear write FAILED (err=%d) - will retry\r\n",
-                     name, (int)st);
-        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
-                       ((uint32)devIdx << 8u) | 0x30u);
+        Debug_Printf("[HOF %s] result write 0x103F FAILED\r\n", name);
+        prv_NvFault(devIdx, 0x34u);
+    }
+    if (Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u) != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s] busy-clear write FAILED\r\n", name);
+        prv_NvFault(devIdx, 0x30u);
     }
     else
     {
-        Debug_Printf("[HOF %s] busy cleared (0x103D=0): EC ready for next request\r\n",
-                     name);
+        Debug_Printf("[HOF %s] result 0x103F=%u (%s), busy cleared (0x103D=0)\r\n",
+                     name, (unsigned)result, UsbPd_Handoff_ResultName(result));
     }
 }
 
-static void prv_Complete(uint8 devIdx)
+/* After a 0xC0 the PD may have dropped this request (older PD builds abort to
+ * Safe and clear Busy themselves). Only report if Busy is still set for the
+ * same payload; a different payload with Busy set is a new request. */
+static void prv_ReportAfterPdTimeout(uint8 devIdx, uint8 result)
 {
-    prv_ClearBusy(devIdx);
-    s_hof[devIdx].completions++;
-    s_hof[devIdx].state = USBPD_HOF_DONE;
-    Debug_Printf("[HOF %s] APU_BUSY -> DONE (complete, %u ms)\r\n",
-                 CYPD_DEVICES[devIdx].name,
-                 (unsigned)(Stm_GetTimeMs() - s_hof[devIdx].tStartMs));
-    s_hof[devIdx].state = USBPD_HOF_IDLE;
-}
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
 
-static void prv_Timeout(uint8 devIdx, const char *src)
-{
-    const char *name = CYPD_DEVICES[devIdx].name;
-
-    s_hof[devIdx].state = USBPD_HOF_RECOVERING;
-    s_hof[devIdx].timeouts++;
-    Debug_Printf("[HOF %s] -> RECOVERING (%s timeout, %u ms)\r\n", name, src,
-                 (unsigned)(Stm_GetTimeMs() - s_hof[devIdx].tStartMs));
-    NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
-                   ((uint32)devIdx << 8u) | 0x31u);
-
-    /* Phase 3 recovery is one-shot: there is no retry ladder or Safe-mode
-     * payload yet (Phase 5). The EC finishes its recovery and clears busy so
-     * the PD can proceed. Busy clear means "EC ready", not "APU updated". */
-    prv_ClearBusy(devIdx);
-    s_hof[devIdx].state = USBPD_HOF_IDLE;
-    Debug_Printf("[HOF %s] RECOVERING -> IDLE\r\n", name);
-}
-
-/* Dispatch a PENDING request to the APU stub once readiness is met. */
-static void prv_TryDispatch(uint8 devIdx)
-{
-    const char *name = CYPD_DEVICES[devIdx].name;
-    boolean ready;
-
-    if (s_hof[devIdx].state != USBPD_HOF_PENDING)
+    if (!prv_ReadUserRegs(devIdx, buf))
     {
         return;
     }
-
-    /* Readiness gate (C8): a real request waits until the APU is out of reset
-     * (P15.5 high) AND its crossbar reports ready (USB_PD_Status[5]).
-     * Injected/test requests bypass the gate. */
-    ready = s_hof[devIdx].testBypass || UsbPdManager_IsApuReadyForWrite();
-    if (!ready)
+    if (buf[USBPD_HOF_PAYLOAD_LEN] != 1u)
     {
-        if (!s_hof[devIdx].heldNoted)
+        Debug_Printf("[HOF %s] after 0xC0: PD already cleared Busy - nothing to "
+                     "report\r\n", prv_Name(devIdx));
+        return;
+    }
+    if (memcmp(buf, s_hof[devIdx].payload, USBPD_HOF_PAYLOAD_LEN) == 0)
+    {
+        prv_ReportToPd(devIdx, result);
+        return;
+    }
+    Debug_Printf("[HOF %s] after 0xC0: Busy=1 with a new payload - treating as a "
+                 "new request\r\n", prv_Name(devIdx));
+    memcpy(s_hof[devIdx].nextPayload, buf, USBPD_HOF_PAYLOAD_LEN);
+    s_hof[devIdx].nextBusy  = 1u;
+    s_hof[devIdx].nextValid = TRUE;
+}
+
+static void prv_ReleaseApu(uint8 devIdx)
+{
+    if (s_apuOwner == devIdx)
+    {
+        s_apuOwner = HOF_NO_OWNER;
+    }
+}
+
+static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
+                             boolean testBypass, boolean pdOwned,
+                             boolean safeOnly, uint8 forcedResult,
+                             const char *why);
+
+static void prv_Finish(uint8 devIdx, uint8 result)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    const char *name = prv_Name(devIdx);
+
+    if ((h->forcedResult != HPI_APU_RESULT_OK) && (result == HPI_APU_RESULT_OK))
+    {
+        result = h->forcedResult;
+    }
+    prv_ReleaseApu(devIdx);
+
+    switch (result)
+    {
+        case HPI_APU_RESULT_OK:      h->completions++; break;
+        case HPI_APU_RESULT_NAK:     h->naks++;        prv_NvFault(devIdx, 0x35u); break;
+        case HPI_APU_RESULT_TIMEOUT: h->timeouts++;    prv_NvFault(devIdx, 0x31u); break;
+        case HPI_APU_RESULT_REJECT:  h->rejects++;     prv_NvFault(devIdx, 0x36u); break;
+        case HPI_APU_RESULT_APU_OFF: h->apuOff++;      prv_NvFault(devIdx, 0x37u); break;
+        default: break;
+    }
+
+    h->state = USBPD_HOF_DONE;
+    if (h->pdTimedOut && h->pdOwned && !h->testBypass)
+    {
+        prv_ReportAfterPdTimeout(devIdx, result);
+    }
+    else
+    {
+        prv_ReportToPd(devIdx, result);
+    }
+    h->lastResult = result;
+    Debug_Printf("[HOF %s] -> IDLE: result %s, APU mode %s, %u ms\r\n", name,
+                 UsbPd_Handoff_ResultName(result), prv_ModeName(h->lastMode),
+                 (unsigned)(Stm_GetTimeMs() - h->tStartMs));
+
+    h->state      = USBPD_HOF_IDLE;
+    h->safeStep   = FALSE;
+    h->safeOnly   = FALSE;
+    h->abortReq   = FALSE;
+    h->pdOwned    = FALSE;
+    h->pdTimedOut = FALSE;
+    h->testBypass = FALSE;
+    h->forcedResult = HPI_APU_RESULT_OK;
+
+    if (h->nextValid)
+    {
+        h->nextValid = FALSE;
+        prv_StartRequest(devIdx, h->nextPayload, h->nextBusy, FALSE,
+                         (boolean)(h->nextBusy == 1u), FALSE,
+                         HPI_APU_RESULT_OK, "queued 0xE0");
+    }
+}
+
+/* Turn the active request into "drive Safe, then finish". Used for detach
+ * (result REJECT) and PD reset (no PD reporting). */
+static void prv_ConvertToSafe(uint8 devIdx, uint8 forcedResult, const char *why)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+
+    h->safeOnly     = TRUE;
+    h->safeStep     = FALSE;
+    h->safeDone     = FALSE;
+    h->abortReq     = FALSE;
+    h->attempt      = 1u;
+    h->forcedResult = forcedResult;
+    h->state        = USBPD_HOF_PENDING;
+    h->aborts++;
+    Debug_Printf("[HOF %s] %s: driving the APU to Safe before finishing\r\n",
+                 prv_Name(devIdx), why);
+    prv_NvFault(devIdx, 0x38u);
+}
+
+static void prv_RecordTiming(uint8 mode, uint32 ms)
+{
+    if (mode > APU_MODE_MAX)
+    {
+        return;
+    }
+    s_cfgLastMs[mode] = ms;
+    if (ms > s_cfgMaxMs[mode])
+    {
+        s_cfgMaxMs[mode] = ms;
+    }
+    s_cfgCount[mode]++;
+}
+
+/* Service USBC_PD_INT when no command is in flight, so stale sources are
+ * cleared and the crossbar-ready state is mirrored on every change. */
+static void prv_ServiceIdleInt(void)
+{
+    uint8 i;
+    UsbPd_ApuStatus_t s;
+
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        boolean before = UsbPd_ApuIf_GetCrossbarMirror(i);
+        if (UsbPd_ApuIf_Service(i, s_apuIndex[i], &s) != I2C_OK)
         {
-            Debug_Printf("[HOF %s] PENDING held: APU not ready (P15.5=%u crossbar=%u)\r\n",
-                         name, (unsigned)UsbPdManager_IsApuReady(),
-                         (unsigned)UsbPdManager_IsApuCrossbarReady());
-            s_hof[devIdx].heldNoted = TRUE;
+            continue;
+        }
+        if ((s.intStatus & ~APU_INT_CROSSBAR_STATUS) != 0u)
+        {
+            Debug_Printf("[APU 0x%02X] INT status 0x%02X crossbar=%u%s\r\n",
+                         (unsigned)UsbPd_ApuIf_Addr(i), (unsigned)s.intStatus,
+                         (unsigned)s.crossbarReady,
+                         (before != s.crossbarReady) ? " (changed)" : "");
+        }
+    }
+}
+
+/* ================================================================== */
+/*  Command planning and the APU write                                */
+/* ================================================================== */
+
+typedef enum { PLAN_WRITE, PLAN_SKIP, PLAN_INVALID } prv_Plan_t;
+
+static prv_Plan_t prv_PlanCommand(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    uint8 desired = prv_DesiredMode(devIdx);
+
+    if (!h->safeOnly &&
+        (((h->payload[1] & APU_MODE_RSVD_BIT) != 0u) || (desired > APU_MODE_MAX)))
+    {
+        return PLAN_INVALID;
+    }
+
+    memcpy(h->cmd, h->payload, USBPD_HOF_PAYLOAD_LEN);
+    h->cmd[0] = s_apuIndex[devIdx];
+
+    /* Guide 5.1.3.7: any change between non-Safe modes goes through Safe.
+     * An unknown APU state (boot, APU reset, failed command) counts as a
+     * change. */
+    h->safeStep = (boolean)(!h->safeDone &&
+                            (desired != APU_MODE_SAFE) &&
+                            (h->lastMode != APU_MODE_SAFE) &&
+                            (h->lastMode != desired));
+    if (h->safeStep || (desired == APU_MODE_SAFE))
+    {
+        h->cmd[1] = (uint8)(h->cmd[1] & (uint8)~(APU_MODE_MASK | APU_MODE_RSVD_BIT));
+    }
+
+    if (!h->safeStep && !prv_UseStub(devIdx) &&
+        (h->lastMode != APU_MODE_UNKNOWN) &&
+        (memcmp(h->cmd, h->lastCmd, USBPD_HOF_PAYLOAD_LEN) == 0))
+    {
+        return PLAN_SKIP;
+    }
+    return PLAN_WRITE;
+}
+
+static void prv_AttemptFailed(uint8 devIdx, uint8 result, const char *why);
+
+static void prv_Dispatch(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    const char *name = prv_Name(devIdx);
+    uint32 now = Stm_GetTimeMs();
+    prv_Plan_t plan;
+
+    plan = prv_PlanCommand(devIdx);
+    if (plan == PLAN_INVALID)
+    {
+        Debug_Printf("[HOF %s] invalid Mode in payload byte1=0x%02X - rejected, "
+                     "APU not written\r\n", name, (unsigned)h->payload[1]);
+        prv_Finish(devIdx, HPI_APU_RESULT_REJECT);
+        return;
+    }
+    if (plan == PLAN_SKIP)
+    {
+        Debug_Printf("[HOF %s] APU already in this state (%s) - no write\r\n",
+                     name, prv_ModeName(h->lastMode));
+        prv_Finish(devIdx, HPI_APU_RESULT_OK);
+        return;
+    }
+
+    if (h->payload[0] != h->cmd[0])
+    {
+        Debug_Printf("[HOF %s] PD Index 0x%02X replaced by EC Index 0x%02X\r\n",
+                     name, (unsigned)h->payload[0], (unsigned)h->cmd[0]);
+    }
+
+    s_apuOwner = devIdx;
+    h->tCmdMs  = now;
+    h->tPollMs = now;
+
+    if (prv_UseStub(devIdx))
+    {
+        h->stubDueMs = now + s_apuDelayMs;
+        h->state     = USBPD_HOF_APU_BUSY;
+        Debug_Printf("[HOF %s] -> APU_BUSY (stub %s, %u ms): %s %s, attempt %u/%u\r\n",
+                     name, (s_apuMode == USBPD_APU_STUB_COMPLETE) ? "complete" : "timeout",
+                     (unsigned)s_apuDelayMs, h->safeStep ? "Safe step before" : "mode",
+                     prv_ModeName(prv_DesiredMode(devIdx)),
+                     (unsigned)h->attempt, (unsigned)s_cfg.attempts);
+        return;
+    }
+
+    if (UsbPd_ApuIf_IntAsserted())
+    {
+        prv_ServiceIdleInt();
+    }
+
+    if (UsbPd_ApuIf_WriteType1(devIdx, h->cmd) != I2C_OK)
+    {
+        prv_AttemptFailed(devIdx, HPI_APU_RESULT_NAK, "Type-1 write NAK/error");
+        return;
+    }
+    h->state = USBPD_HOF_APU_BUSY;
+    Debug_Printf("[HOF %s] -> APU_BUSY: Type-1 -> 0x%02X %02X %02X %02X %02X %02X "
+                 "(%s%s), attempt %u/%u\r\n", name,
+                 (unsigned)UsbPd_ApuIf_Addr(devIdx),
+                 h->cmd[0], h->cmd[1], h->cmd[2], h->cmd[3], h->cmd[4],
+                 h->safeStep ? "Safe step before " : "",
+                 prv_ModeName(prv_DesiredMode(devIdx)),
+                 (unsigned)h->attempt, (unsigned)s_cfg.attempts);
+}
+
+static void prv_AttemptFailed(uint8 devIdx, uint8 result, const char *why)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    const char *name = prv_Name(devIdx);
+
+    prv_ReleaseApu(devIdx);
+    if (!prv_UseStub(devIdx))
+    {
+        /* The APU may have taken part of the command: its state is unknown,
+         * so the next command goes through Safe first. */
+        h->lastMode = APU_MODE_UNKNOWN;
+    }
+    Debug_Printf("[HOF %s] attempt %u/%u failed: %s (%s)\r\n", name,
+                 (unsigned)h->attempt, (unsigned)s_cfg.attempts, why,
+                 UsbPd_Handoff_ResultName(result));
+
+    if (h->nextValid)
+    {
+        prv_Finish(devIdx, result);
+        return;
+    }
+    h->safeDone = FALSE;
+    if (h->abortReq && !h->safeOnly)
+    {
+        prv_ConvertToSafe(devIdx, HPI_APU_RESULT_REJECT, "abort");
+        return;
+    }
+    if (h->attempt < s_cfg.attempts)
+    {
+        h->attempt++;
+        h->state    = USBPD_HOF_RECOVERING;
+        h->tRetryMs = Stm_GetTimeMs();
+        return;
+    }
+    prv_Finish(devIdx, result);
+}
+
+static void prv_CommandDone(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    const char *name = prv_Name(devIdx);
+    uint32 now = Stm_GetTimeMs();
+    uint8 mode = (uint8)(h->cmd[1] & APU_MODE_MASK);
+    uint32 took = now - h->tCmdMs;
+
+    prv_ReleaseApu(devIdx);
+    if (!prv_UseStub(devIdx))
+    {
+        h->lastMode = mode;
+        memcpy(h->lastCmd, h->cmd, USBPD_HOF_PAYLOAD_LEN);
+        prv_RecordTiming(mode, took);
+    }
+    Debug_Printf("[HOF %s] APU Command Complete: %s in %u ms\r\n", name,
+                 prv_ModeName(mode), (unsigned)took);
+
+    if (h->nextValid)
+    {
+        prv_Finish(devIdx, HPI_APU_RESULT_OK);
+        return;
+    }
+    if (h->safeStep)
+    {
+        h->safeStep    = FALSE;
+        h->safeDone    = TRUE;
+        h->tSafeDoneMs = now;
+        if (h->abortReq && !h->safeOnly)
+        {
+            /* Already in Safe: the detach abort is satisfied. */
+            h->aborts++;
+            prv_Finish(devIdx, HPI_APU_RESULT_REJECT);
+            return;
+        }
+        h->state = USBPD_HOF_PENDING;
+        return;
+    }
+    if ((h->tSafeDoneMs != 0u) && (mode != APU_MODE_SAFE))
+    {
+        uint32 dwell = now - h->tSafeDoneMs;
+        Debug_Printf("[HOF %s] Safe dwell %u ms%s\r\n", name, (unsigned)dwell,
+                     (dwell >= USBPD_SAFE_DWELL_LIMIT_MS) ? " - EXCEEDS 84 ms limit" : "");
+        h->tSafeDoneMs = 0u;
+    }
+    if (h->abortReq && !h->safeOnly && (mode != APU_MODE_SAFE))
+    {
+        prv_ConvertToSafe(devIdx, HPI_APU_RESULT_REJECT, "abort");
+        return;
+    }
+    prv_Finish(devIdx, HPI_APU_RESULT_OK);
+}
+
+/* APU_BUSY: wait for USBC_PD_INT (or poll Type-5) and decode the status. */
+static void prv_PollCommand(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    uint32 now = Stm_GetTimeMs();
+    UsbPd_ApuStatus_t s;
+
+    if (prv_UseStub(devIdx))
+    {
+        if ((sint32)(now - h->stubDueMs) >= 0)
+        {
+            if (s_apuMode == USBPD_APU_STUB_COMPLETE)
+            {
+                prv_CommandDone(devIdx);
+            }
+            else
+            {
+                prv_AttemptFailed(devIdx, HPI_APU_RESULT_TIMEOUT, "stub timeout");
+            }
         }
         return;
     }
 
-    s_hof[devIdx].stubDeadlineMs = Stm_GetTimeMs() + s_apuDelayMs;
-    s_hof[devIdx].state = USBPD_HOF_APU_BUSY;
-    Debug_Printf("[HOF %s] PENDING -> APU_BUSY: dispatch to APU stub "
-                 "(mode=%s, delay=%u ms)\r\n", name,
-                 (s_apuMode == USBPD_APU_STUB_COMPLETE) ? "complete" : "timeout",
-                 (unsigned)s_apuDelayMs);
+    if (UsbPd_ApuIf_IntAsserted() || prv_Expired(now, h->tPollMs, USBPD_APU_POLL_MS))
+    {
+        h->tPollMs = now;
+        if (UsbPd_ApuIf_Service(devIdx, h->cmd[0], &s) == I2C_OK)
+        {
+            if (s.haveT3)
+            {
+                if (s.cmdStatus == APU_CMD_ST_COMPLETE)
+                {
+                    if (s.error)
+                    {
+                        Debug_Printf("[HOF %s] Type-3 Error flag with Complete "
+                                     "(byte0=0x%02X)\r\n", prv_Name(devIdx),
+                                     (unsigned)s.t3[0]);
+                    }
+                    prv_CommandDone(devIdx);
+                    return;
+                }
+                if (s.cmdStatus == APU_CMD_ST_TIMEOUT)
+                {
+                    prv_AttemptFailed(devIdx, HPI_APU_RESULT_TIMEOUT,
+                                      "APU reported Command Timeout");
+                    return;
+                }
+                if (s.error)
+                {
+                    prv_AttemptFailed(devIdx, HPI_APU_RESULT_REJECT,
+                                      "APU Error flag (sequence/Index/length)");
+                    return;
+                }
+            }
+        }
+    }
+
+    if (prv_Expired(now, h->tCmdMs, s_cfg.attemptTimeoutMs))
+    {
+        prv_AttemptFailed(devIdx, HPI_APU_RESULT_TIMEOUT, "no Command Complete");
+    }
+}
+
+/* PENDING: readiness gate (P15.5 AND Crossbar-Ready) and APU arbitration. */
+static boolean prv_TryDispatch(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    const char *name = prv_Name(devIdx);
+    uint32 now = Stm_GetTimeMs();
+    boolean apuOn;
+    boolean xbar;
+
+    if (h->abortReq && !h->safeOnly)
+    {
+        if (prv_DesiredMode(devIdx) == APU_MODE_SAFE)
+        {
+            h->abortReq = FALSE;    /* request is already a Safe request */
+        }
+        else
+        {
+            prv_ConvertToSafe(devIdx, HPI_APU_RESULT_REJECT, "detach");
+        }
+    }
+
+    if (h->testBypass)
+    {
+        apuOn = TRUE;
+        xbar  = TRUE;
+    }
+    else
+    {
+        apuOn = UsbPdManager_IsApuReady();
+        xbar  = FALSE;
+        if (apuOn)
+        {
+            xbar = prv_UseStub(devIdx)
+                   ? ((UsbPd_ApuIf_GetCrossbarForce() == APU_CROSSBAR_AUTO) ||
+                      (UsbPd_ApuIf_GetCrossbarForce() != 0u))
+                   : UsbPd_ApuIf_IsCrossbarReady(devIdx);
+        }
+    }
+
+    if (!(apuOn && xbar))
+    {
+        if (!h->heldNoted)
+        {
+            Debug_Printf("[HOF %s] PENDING held: APU not ready (P15.5=%u crossbar=%u)\r\n",
+                         name, (unsigned)apuOn, (unsigned)xbar);
+            h->heldNoted = TRUE;
+        }
+        if (!h->pdOwned)
+        {
+            /* Nobody waits: keep the desired state and apply it when ready. */
+            if (!h->safeOnly)
+            {
+                Debug_Printf("[HOF %s] deferred until the APU is ready\r\n", name);
+            }
+            {
+                boolean replay = (boolean)!h->safeOnly;
+                h->state = USBPD_HOF_IDLE;
+                h->safeOnly = FALSE;
+                h->abortReq = FALSE;
+                h->replayPending = replay;
+            }
+            return FALSE;
+        }
+        if (!apuOn || prv_Expired(now, h->tStartMs, s_cfg.readyWaitMs))
+        {
+            boolean replay = (boolean)!h->safeOnly;
+            Debug_Printf("[HOF %s] APU %s - completing with APU_OFF%s\r\n", name,
+                         apuOn ? "crossbar not ready in time" : "in reset (P15.5 low)",
+                         replay ? ", desired state kept for S0" : "");
+            prv_Finish(devIdx, HPI_APU_RESULT_APU_OFF);
+            if (s_hof[devIdx].state == USBPD_HOF_IDLE)
+            {
+                s_hof[devIdx].replayPending = replay;
+            }
+        }
+        return FALSE;
+    }
+
+    if ((s_apuOwner != HOF_NO_OWNER) && (s_apuOwner != devIdx))
+    {
+        return FALSE;
+    }
+    if (s_apuQuiet)
+    {
+        if ((sint32)(now - s_apuQuietUntilMs) < 0)
+        {
+            return FALSE;
+        }
+        s_apuQuiet = FALSE;
+    }
+    prv_Dispatch(devIdx);
+    return TRUE;
+}
+
+static void prv_Step(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    uint8 n;
+
+    for (n = 0u; n < HOF_STEP_LIMIT; n++)
+    {
+        UsbPd_HofState_t before = h->state;
+        uint32 now = Stm_GetTimeMs();
+
+        if ((h->state != USBPD_HOF_IDLE) && h->pdOwned && !h->testBypass &&
+            prv_Expired(now, h->tStartMs, s_cfg.watchdogMs))
+        {
+            Debug_Printf("[HOF %s] watchdog %u ms expired in %s\r\n", prv_Name(devIdx),
+                         (unsigned)s_cfg.watchdogMs, UsbPd_Handoff_StateName(h->state));
+            if ((h->state == USBPD_HOF_APU_BUSY) && !prv_UseStub(devIdx))
+            {
+                h->lastMode        = APU_MODE_UNKNOWN;
+                s_apuQuiet         = TRUE;
+                s_apuQuietUntilMs  = h->tCmdMs + s_cfg.attemptTimeoutMs;
+            }
+            prv_Finish(devIdx, HPI_APU_RESULT_TIMEOUT);
+            return;
+        }
+
+        switch (h->state)
+        {
+            case USBPD_HOF_PENDING:
+                (void)prv_TryDispatch(devIdx);
+                break;
+            case USBPD_HOF_APU_BUSY:
+                prv_PollCommand(devIdx);
+                break;
+            case USBPD_HOF_RECOVERING:
+                if (prv_UseStub(devIdx) ||
+                    prv_Expired(now, h->tRetryMs, USBPD_APU_RETRY_GAP_MS))
+                {
+                    h->state = USBPD_HOF_PENDING;
+                }
+                break;
+            default:
+                return;
+        }
+        if (h->state == before)
+        {
+            return;     /* blocked: wait for the next pass */
+        }
+    }
 }
 
 static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
-                             boolean testBypass)
+                             boolean testBypass, boolean pdOwned,
+                             boolean safeOnly, uint8 forcedResult,
+                             const char *why)
 {
-    const char *name = CYPD_DEVICES[devIdx].name;
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    const char *name = prv_Name(devIdx);
 
-    if (s_hof[devIdx].state != USBPD_HOF_IDLE)
+    if ((h->state == USBPD_HOF_APU_BUSY) && (s_apuOwner == devIdx))
+    {
+        /* A command is on the APU: it must complete or time out before the
+         * next write. The older request stops reporting to the PD. */
+        Debug_Printf("[HOF %s] new request while APU_BUSY - queued, older "
+                     "request no longer reports\r\n", name);
+        memcpy(h->nextPayload, payload, USBPD_HOF_PAYLOAD_LEN);
+        h->nextBusy  = busy;
+        h->nextValid = TRUE;
+        h->pdOwned   = FALSE;
+        return;
+    }
+    if (h->state != USBPD_HOF_IDLE)
     {
         Debug_Printf("[HOF %s] new request while %s - replacing\r\n", name,
-                     prv_StateName(s_hof[devIdx].state));
+                     UsbPd_Handoff_StateName(h->state));
+        prv_ReleaseApu(devIdx);
     }
 
-    memcpy(s_hof[devIdx].payload, payload, USBPD_HOF_PAYLOAD_LEN);
-    s_hof[devIdx].busy       = busy;
-    s_hof[devIdx].attempt    = 0u;
-    s_hof[devIdx].testBypass = testBypass;
-    s_hof[devIdx].heldNoted  = FALSE;
-    s_hof[devIdx].tStartMs   = Stm_GetTimeMs();
-    s_hof[devIdx].state      = USBPD_HOF_PENDING;
-    s_hof[devIdx].requests++;
+    memcpy(h->payload, payload, USBPD_HOF_PAYLOAD_LEN);
+    h->busy          = busy;
+    h->attempt       = 1u;
+    h->testBypass    = testBypass;
+    h->pdOwned       = pdOwned;
+    h->pdTimedOut    = FALSE;
+    h->safeOnly      = safeOnly;
+    h->safeStep      = FALSE;
+    h->safeDone      = FALSE;
+    h->abortReq      = FALSE;
+    h->forcedResult  = forcedResult;
+    h->replayPending = FALSE;
+    h->heldNoted     = FALSE;
+    h->tSafeDoneMs   = 0u;
+    h->tStartMs      = Stm_GetTimeMs();
+    h->state         = USBPD_HOF_PENDING;
+    h->requests++;
 
-    Debug_Printf("[HOF %s] IDLE -> PENDING%s payload=%02X %02X %02X %02X %02X busy=%u\r\n",
-                 name, testBypass ? " (injected)" : "",
+    Debug_Printf("[HOF %s] IDLE -> PENDING (%s%s) payload=%02X %02X %02X %02X %02X "
+                 "busy=%u -> %s\r\n", name, why, testBypass ? ", injected" : "",
                  payload[0], payload[1], payload[2], payload[3], payload[4],
-                 (unsigned)busy);
+                 (unsigned)busy, prv_ModeName(prv_DesiredMode(devIdx)));
 
-    prv_TryDispatch(devIdx);
+    prv_Step(devIdx);
+}
+
+/* Deferred re-apply: once the APU is ready, re-read the PD and apply its
+ * latest desired state (Busy=1 is serviced as a normal request). */
+static void prv_RunReplay(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h = &s_hof[devIdx];
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
+    uint32 now = Stm_GetTimeMs();
+
+    if (!h->replayPending || (h->state != USBPD_HOF_IDLE) ||
+        !prv_Expired(now, h->tReplayPollMs, USBPD_APU_READY_POLL_MS))
+    {
+        return;
+    }
+    h->tReplayPollMs = now;
+    if (!UsbPdManager_IsApuReady())
+    {
+        return;
+    }
+    if ((s_path == USBPD_APU_PATH_REAL) && !UsbPd_ApuIf_IsCrossbarReady(devIdx))
+    {
+        return;
+    }
+    h->replayPending = FALSE;
+    if (!prv_ReadUserRegs(devIdx, buf))
+    {
+        return;     /* PD not reachable; its re-bring-up reconciles */
+    }
+    if (buf[USBPD_HOF_PAYLOAD_LEN] == 1u)
+    {
+        prv_StartRequest(devIdx, buf, 1u, FALSE, TRUE, FALSE,
+                         HPI_APU_RESULT_OK, "APU ready, Busy=1");
+    }
+    else if (((buf[4] & 0x01u) != 0u) && ((buf[1] & APU_MODE_MASK) != APU_MODE_SAFE))
+    {
+        prv_StartRequest(devIdx, buf, 0u, FALSE, FALSE, FALSE,
+                         HPI_APU_RESULT_OK, "APU ready, re-apply desired state");
+    }
+    else
+    {
+        Debug_Printf("[HOF %s] APU ready: no connection to re-apply\r\n",
+                     prv_Name(devIdx));
+    }
 }
 
 /* ================================================================== */
 /*  Rich diagnostic capture (read-only)                               */
 /* ================================================================== */
 
-/*
- * Decode the 5-byte Type-1 payload the PD places at 0x1038. It uses the same
- * AMD 40-bit per-port bitmap documented in UsbPd_ApuProxy.h (the format the
- * EC forwards to the APU), so we can print named fields, not just hex.
- *
- * NOTE: the exact field map for the PD->EC direction is pending confirmation
- * with the PD firmware owner. The raw bytes are always printed first so the
- * decode below is a provisional convenience, not the source of truth.
- */
 static void prv_DecodePayload(uint8 devIdx, const uint8 *p)
 {
-    const char *name = CYPD_DEVICES[devIdx].name;
+    const char *name = prv_Name(devIdx);
     uint64 w = (uint64)p[0]
              | ((uint64)p[1] << 8)
              | ((uint64)p[2] << 16)
              | ((uint64)p[3] << 24)
              | ((uint64)p[4] << 32);
 
-    Debug_Printf("[HOF %s]   decode: Index=%u Mode=0x%X Orient=%s TypeC=%u "
+    Debug_Printf("[HOF %s]   decode: Index=%u Mode=%u(%s) Orient=%s TypeC=%u "
                  "Role=%s\r\n",
                  name,
-                 (unsigned)(w & 0xFFu),           /* bits 7:0  Index        */
-                 (unsigned)((w >> 8) & 0xFu),      /* bits 11:8 Mode         */
-                 ((w >> 12) & 1u) ? "CC2" : "CC1", /* bit 12    Orientation  */
-                 (unsigned)((w >> 32) & 1u),       /* bit 32    TypeC        */
-                 ((w >> 15) & 1u) ? "source" : "sink"); /* bit 15 Port_Role  */
+                 (unsigned)(w & 0xFFu),
+                 (unsigned)((w >> 8) & 0xFu),
+                 prv_ModeName((uint8)((w >> 8) & 0xFu)),
+                 ((w >> 12) & 1u) ? "flipped" : "normal",
+                 (unsigned)((w >> 32) & 1u),
+                 ((w >> 15) & 1u) ? "UFP" : "DFP");
     Debug_Printf("[HOF %s]   decode: USB4=%u TBT3=%u DataReset=%u "
                  "RetimedActive=%u ActiveCable=%u CableVer=0x%02X\r\n",
                  name,
-                 (unsigned)((w >> 16) & 1u),       /* bit 16    USB4         */
-                 (unsigned)((w >> 17) & 1u),       /* bit 17    TBT3         */
-                 (unsigned)((w >> 14) & 1u),       /* bit 14    Data_Reset   */
-                 (unsigned)((w >> 19) & 1u),       /* bit 19    Retimed      */
-                 (unsigned)((w >> 23) & 1u),       /* bit 23    Active_Cable */
-                 (unsigned)((w >> 24) & 0xFFu));   /* bits 31:24 Cable_ver   */
+                 (unsigned)((w >> 16) & 1u),
+                 (unsigned)((w >> 17) & 1u),
+                 (unsigned)((w >> 14) & 1u),
+                 (unsigned)((w >> 19) & 1u),
+                 (unsigned)((w >> 23) & 1u),
+                 (unsigned)((w >> 24) & 0xFFu));
 }
 
 void UsbPd_Handoff_Capture(uint8 devIdx)
 {
     const char *name;
-    uint8 ur[USBPD_HOF_PAYLOAD_LEN + 1u];   /* [0..4]=payload, [5]=busy */
+    uint8 ur[8];    /* [0..4] payload, [5] busy, [6] unused, [7] result */
     uint8 tcs = 0u;
     uint8 pd[4] = { 0u, 0u, 0u, 0u };
     uint8 alt = 0u;
@@ -254,7 +958,7 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
     {
         return;
     }
-    name = CYPD_DEVICES[devIdx].name;
+    name = prv_Name(devIdx);
 
     Debug_Printf("[HOF %s] ---- live capture (read-only) ----\r\n", name);
 
@@ -267,13 +971,12 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
     else
     {
         Debug_Printf("[HOF %s]   USER_REGS 0x1038: payload=%02X %02X %02X %02X "
-                     "%02X  busy(0x103D)=%u\r\n", name,
+                     "%02X  busy(0x103D)=%u  result(0x103F)=%u\r\n", name,
                      ur[0], ur[1], ur[2], ur[3], ur[4],
-                     (unsigned)ur[USBPD_HOF_PAYLOAD_LEN]);
+                     (unsigned)ur[5], (unsigned)ur[7]);
         prv_DecodePayload(devIdx, ur);
     }
 
-    /* Correlated status registers (best-effort; ignore individual errors). */
     (void)Cypd_HpiRead(devIdx, HPI_REG_TYPE_C_STATUS, &tcs, 1u);
     (void)Cypd_HpiRead(devIdx, HPI_REG_PD_STATUS, pd, 4u);
     (void)Cypd_HpiRead(devIdx, HPI_REG_ALT_MODE_STATUS, &alt, 1u);
@@ -295,54 +998,42 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
                      name, (unsigned)alt, (unsigned)vbus);
     }
 
-    Debug_Printf("[HOF %s]   state=%s  APU-ready(P15.5)=%s  stub=%s/%u ms  "
-                 "req=%u done=%u to=%u\r\n", name,
-                 prv_StateName(s_hof[devIdx].state),
-                 UsbPdManager_IsApuReady() ? "yes" : "no",
-                 (s_apuMode == USBPD_APU_STUB_COMPLETE) ? "complete" : "timeout",
-                 (unsigned)s_apuDelayMs,
+    Debug_Printf("[HOF %s]   state=%s APU-mode=%s P15.5=%s crossbar=%u path=%s "
+                 "req=%u ok=%u to=%u nak=%u rej=%u off=%u\r\n", name,
+                 UsbPd_Handoff_StateName(s_hof[devIdx].state),
+                 prv_ModeName(s_hof[devIdx].lastMode),
+                 UsbPdManager_IsApuReady() ? "high" : "low",
+                 (unsigned)UsbPd_ApuIf_GetCrossbarMirror(devIdx),
+                 (s_path == USBPD_APU_PATH_REAL) ? "real" : "stub",
                  (unsigned)s_hof[devIdx].requests,
                  (unsigned)s_hof[devIdx].completions,
-                 (unsigned)s_hof[devIdx].timeouts);
+                 (unsigned)s_hof[devIdx].timeouts,
+                 (unsigned)s_hof[devIdx].naks,
+                 (unsigned)s_hof[devIdx].rejects,
+                 (unsigned)s_hof[devIdx].apuOff);
 }
 
 void UsbPd_Handoff_RunLive(uint8 devIdx)
 {
     uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
-    Cypd_Status_t st;
-    const char *name;
 
     if (devIdx >= CYPD_DEVICE_COUNT)
     {
         return;
     }
-    name = CYPD_DEVICES[devIdx].name;
-
-    /* 1. Always dump the full context first. */
     UsbPd_Handoff_Capture(devIdx);
-
-    /* 2. Re-read payload + busy and act on the REAL bytes. */
-    st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf, sizeof(buf));
-    if (st != CYPD_OK)
+    if (!prv_ReadUserRegs(devIdx, buf))
     {
-        Debug_Printf("[HOF %s] live: USER_REGS read FAILED (err=%d)\r\n",
-                     name, (int)st);
-        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
-                       ((uint32)devIdx << 8u) | 0x32u);
         return;
     }
-
     if (buf[USBPD_HOF_PAYLOAD_LEN] != 1u)
     {
-        Debug_Printf("[HOF %s] live: busy=%u -> no real pending request; "
-                     "nothing dispatched (payload captured above)\r\n",
-                     name, (unsigned)buf[USBPD_HOF_PAYLOAD_LEN]);
+        Debug_Printf("[HOF %s] live: busy=%u -> no pending request\r\n",
+                     prv_Name(devIdx), (unsigned)buf[USBPD_HOF_PAYLOAD_LEN]);
         return;
     }
-
-    Debug_Printf("[HOF %s] live: busy=1 -> running the REAL payload through the "
-                 "state machine (APU stubbed, real busy-clear)\r\n", name);
-    prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE);
+    prv_StartRequest(devIdx, buf, 1u, FALSE, TRUE, FALSE, HPI_APU_RESULT_OK,
+                     "live");
 }
 
 /* ================================================================== */
@@ -351,53 +1042,57 @@ void UsbPd_Handoff_RunLive(uint8 devIdx)
 
 void UsbPd_Handoff_Init(void)
 {
+    uint8 i;
+
     memset(s_hof, 0, sizeof(s_hof));
-    s_apuMode    = USBPD_APU_STUB_COMPLETE;
-    s_apuDelayMs = 20u;
-    Debug_Print("[HOF] Phase 3 hand-off init (APU stubbed: complete, 20 ms)\r\n");
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        s_hof[i].lastMode = APU_MODE_UNKNOWN;
+    }
+    s_apuOwner           = HOF_NO_OWNER;
+    s_path               = USBPD_APU_PATH_DEFAULT;
+    s_apuMode            = USBPD_APU_STUB_COMPLETE;
+    s_apuDelayMs         = 20u;
+    s_cfg.attempts         = USBPD_APU_ATTEMPTS;
+    s_cfg.attemptTimeoutMs = USBPD_APU_ATTEMPT_MS;
+    s_cfg.watchdogMs       = USBPD_HOF_WATCHDOG_MS;
+    s_cfg.readyWaitMs      = USBPD_HOF_READY_WAIT_MS;
+    memset(s_cfgLastMs, 0, sizeof(s_cfgLastMs));
+    memset(s_cfgMaxMs, 0, sizeof(s_cfgMaxMs));
+    memset(s_cfgCount, 0, sizeof(s_cfgCount));
+    Debug_Printf("[HOF] hand-off init: APU path=%s, %u x %u ms, watchdog %u ms, "
+                 "ready-wait %u ms\r\n",
+                 (s_path == USBPD_APU_PATH_REAL) ? "real" : "stub",
+                 (unsigned)s_cfg.attempts, (unsigned)s_cfg.attemptTimeoutMs,
+                 (unsigned)s_cfg.watchdogMs, (unsigned)s_cfg.readyWaitMs);
 }
 
 void UsbPd_Handoff_OnRequest(uint8 devIdx)
 {
-    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];   /* [0..4] payload, [5] busy */
-    Cypd_Status_t st;
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
 
     if (devIdx >= CYPD_DEVICE_COUNT)
     {
         return;
     }
-
-    /* Dump the full raw + decoded context on every real 0xE0. */
     UsbPd_Handoff_Capture(devIdx);
-
-    /* Read the 5-byte payload + busy from PORT_USER_REGS in one burst. */
-    st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf, sizeof(buf));
-    if (st != CYPD_OK)
+    if (!prv_ReadUserRegs(devIdx, buf))
     {
-        Debug_Printf("[HOF %s] 0xE0 but PORT_USER_REGS read FAILED (err=%d)\r\n",
-                     CYPD_DEVICES[devIdx].name, (int)st);
-        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
-                       ((uint32)devIdx << 8u) | 0x32u);
         return;
     }
 
-    /* C1: do NOT drop a 0xE0 just because Busy reads 0. The PORT_USER_REGS
-     * read above already succeeded, so this is a genuine Busy=0 (an I2C error
-     * would have returned above), i.e. the PD raised 0xE0 without setting Busy
-     * - the v0.6 anomaly. The payload still carries the desired state, so we
-     * apply the latest payload anyway and flag it. prv_ClearBusy() will leave
-     * 0x103D untouched because busy==0 (we never clear a Busy we do not own). */
+    /* Never drop a 0xE0 because Busy reads 0: the payload still carries the
+     * desired state. Busy we did not see set is never written. */
     if (buf[USBPD_HOF_PAYLOAD_LEN] != 1u)
     {
-        Debug_Printf("[HOF %s] 0xE0 with busy=0x%02X (PD did not set Busy) - ANOMALY: "
-                     "applying latest payload anyway, not dropping (C1)\r\n",
-                     CYPD_DEVICES[devIdx].name,
-                     (unsigned)buf[USBPD_HOF_PAYLOAD_LEN]);
-        NvLog_WriteU32(NVLOG_EVT_USBPD_FAULT, NVLOG_SRC_USBPD, NVLOG_SEV_WARNING,
-                       ((uint32)devIdx << 8u) | 0x33u);
+        Debug_Printf("[HOF %s] 0xE0 with busy=0x%02X (PD did not set Busy) - "
+                     "applying latest payload, not dropping\r\n",
+                     prv_Name(devIdx), (unsigned)buf[USBPD_HOF_PAYLOAD_LEN]);
+        prv_NvFault(devIdx, 0x33u);
     }
-
-    prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE);
+    prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE,
+                     (boolean)(buf[USBPD_HOF_PAYLOAD_LEN] == 1u), FALSE,
+                     HPI_APU_RESULT_OK, "0xE0");
 }
 
 void UsbPd_Handoff_OnTimeout(uint8 devIdx)
@@ -406,62 +1101,165 @@ void UsbPd_Handoff_OnTimeout(uint8 devIdx)
     {
         return;
     }
-
-    /* Dump the full raw + decoded context on every real 0xC0. */
     UsbPd_Handoff_Capture(devIdx);
 
-    if ((s_hof[devIdx].state == USBPD_HOF_PENDING) ||
-        (s_hof[devIdx].state == USBPD_HOF_APU_BUSY))
+    if (s_hof[devIdx].state != USBPD_HOF_IDLE)
     {
-        prv_Timeout(devIdx, "PD 0xC0");
+        /* Retries live in the EC; the PD never resends. Keep going and check
+         * Busy ownership when the request finishes. */
+        s_hof[devIdx].pdTimedOut = TRUE;
+        Debug_Printf("[HOF %s] 0xC0 during %s - EC continues, Busy re-checked "
+                     "at finish\r\n", prv_Name(devIdx),
+                     UsbPd_Handoff_StateName(s_hof[devIdx].state));
     }
     else
     {
-        Debug_Printf("[HOF %s] 0xC0 with no active request (state %s) - noted\r\n",
-                     CYPD_DEVICES[devIdx].name, prv_StateName(s_hof[devIdx].state));
+        Debug_Printf("[HOF %s] 0xC0 with no active request - reconciling\r\n",
+                     prv_Name(devIdx));
+        UsbPd_Handoff_Reconcile(devIdx);
     }
 }
 
-void UsbPd_Handoff_Reconcile(uint8 devIdx)
+void UsbPd_Handoff_OnDetach(uint8 devIdx)
 {
-    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];   /* [0..4] payload, [5] busy */
-    Cypd_Status_t st;
-    const char *name;
+    UsbPd_HofPort_t *h;
 
     if (devIdx >= CYPD_DEVICE_COUNT)
     {
         return;
     }
-    name = CYPD_DEVICES[devIdx].name;
-
-    /* Re-read payload + Busy and reconcile the EC view with the PD. Call after
-     * events the EC may have missed or mis-read: an I2C timeout / bus reinit,
-     * a 0xC0, an APU reset, or an S-state exit (the APU crossbar keeps its last
-     * state across an SoC reset, so the EC cannot rely on events alone). */
-    st = Cypd_HpiRead(devIdx, HPI_REG_PORT_USER_REGS, buf, sizeof(buf));
-    if (st != CYPD_OK)
+    h = &s_hof[devIdx];
+    h->replayPending = FALSE;
+    if ((h->state == USBPD_HOF_IDLE) || h->safeOnly ||
+        (prv_DesiredMode(devIdx) == APU_MODE_SAFE))
     {
-        Debug_Printf("[HOF %s] reconcile: USER_REGS read FAILED (err=%d)\r\n",
-                     name, (int)st);
         return;
     }
+    h->abortReq = TRUE;
+    Debug_Printf("[HOF %s] detach during %s - abort after the current attempt\r\n",
+                 prv_Name(devIdx), UsbPd_Handoff_StateName(h->state));
+    prv_Step(devIdx);
+}
 
+void UsbPd_Handoff_OnPdReset(uint8 devIdx)
+{
+    UsbPd_HofPort_t *h;
+    static const uint8 safePayload[USBPD_HOF_PAYLOAD_LEN] = { 0u, 0u, 0u, 0u, 0u };
+
+    if (devIdx >= CYPD_DEVICE_COUNT)
+    {
+        return;
+    }
+    h = &s_hof[devIdx];
+    h->replayPending = FALSE;
+    h->nextValid     = FALSE;
+
+    if (h->state != USBPD_HOF_IDLE)
+    {
+        /* The PD lost its own state: never write result or Busy for the old
+         * request. */
+        h->pdOwned    = FALSE;
+        h->pdTimedOut = FALSE;
+        Debug_Printf("[HOF %s] PD reset during %s - request abandoned (no result, "
+                     "Busy untouched)\r\n", prv_Name(devIdx),
+                     UsbPd_Handoff_StateName(h->state));
+        if (h->state == USBPD_HOF_APU_BUSY)
+        {
+            h->abortReq = TRUE;
+            if (h->safeOnly || (prv_DesiredMode(devIdx) == APU_MODE_SAFE))
+            {
+                h->abortReq = FALSE;
+            }
+        }
+        else
+        {
+            prv_ConvertToSafe(devIdx, HPI_APU_RESULT_OK, "PD reset");
+            prv_Step(devIdx);
+        }
+        return;
+    }
+    if (h->lastMode != APU_MODE_SAFE)
+    {
+        prv_StartRequest(devIdx, safePayload, 0u, FALSE, FALSE, TRUE,
+                         HPI_APU_RESULT_OK, "PD reset, APU to Safe");
+    }
+}
+
+void UsbPd_Handoff_OnApuReady(boolean ready)
+{
+    uint8 i;
+
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        /* The crossbar may have been reset or kept its last state; treat it
+         * as unknown so the next command goes through Safe. */
+        s_hof[i].lastMode = APU_MODE_UNKNOWN;
+        if (ready)
+        {
+            s_hof[i].replayPending = TRUE;
+            s_hof[i].tReplayPollMs = Stm_GetTimeMs() - USBPD_APU_READY_POLL_MS;
+        }
+    }
+    Debug_Printf("[HOF] APU %s: APU mode unknown%s\r\n",
+                 ready ? "out of reset" : "in reset",
+                 ready ? ", desired state re-applied once Crossbar-Ready" : "");
+}
+
+void UsbPd_Handoff_OnS0Entry(void)
+{
+    Debug_Print("[HOF] S0 entry: re-reading PD state\r\n");
+    UsbPd_Handoff_OnApuReady(TRUE);
+}
+
+void UsbPd_Handoff_Reconcile(uint8 devIdx)
+{
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
+
+    if (devIdx >= CYPD_DEVICE_COUNT)
+    {
+        return;
+    }
+    if (!prv_ReadUserRegs(devIdx, buf))
+    {
+        return;
+    }
     if ((buf[USBPD_HOF_PAYLOAD_LEN] == 1u) && (s_hof[devIdx].state == USBPD_HOF_IDLE))
     {
         Debug_Printf("[HOF %s] reconcile: Busy=1 with no active request - "
-                     "servicing outstanding request\r\n", name);
-        prv_StartRequest(devIdx, buf, buf[USBPD_HOF_PAYLOAD_LEN], FALSE);
+                     "servicing it\r\n", prv_Name(devIdx));
+        prv_StartRequest(devIdx, buf, 1u, FALSE, TRUE, FALSE,
+                         HPI_APU_RESULT_OK, "reconcile");
     }
 }
 
 void UsbPd_Handoff_StartupReconcile(void)
 {
     uint8 i;
+    uint8 buf[USBPD_HOF_PAYLOAD_LEN + 1u];
+
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
     {
-        Debug_Printf("[HOF %s] startup reconcile (C6): checking for stale Busy\r\n",
-                     CYPD_DEVICES[i].name);
-        UsbPd_Handoff_Reconcile(i);
+        if (!prv_ReadUserRegs(i, buf) || (buf[USBPD_HOF_PAYLOAD_LEN] != 1u))
+        {
+            continue;
+        }
+        Debug_Printf("[HOF %s] startup: stale Busy=1 from before this EC boot\r\n",
+                     prv_Name(i));
+        if (!UsbPdManager_IsApuReady())
+        {
+            /* APU in reset: nothing to return to Safe. Report and release. */
+            memcpy(s_hof[i].payload, buf, USBPD_HOF_PAYLOAD_LEN);
+            s_hof[i].busy    = 1u;
+            s_hof[i].pdOwned = TRUE;
+            s_hof[i].requests++;
+            s_hof[i].tStartMs = Stm_GetTimeMs();
+            prv_Finish(i, HPI_APU_RESULT_APU_OFF);
+        }
+        else
+        {
+            prv_StartRequest(i, buf, 1u, FALSE, TRUE, TRUE,
+                             HPI_APU_RESULT_REJECT, "stale Busy, APU to Safe");
+        }
     }
 }
 
@@ -470,40 +1268,23 @@ void UsbPd_Handoff_Run(void)
     uint8 i;
     uint32 now = Stm_GetTimeMs();
 
+    if ((s_apuOwner == HOF_NO_OWNER) && (s_path == USBPD_APU_PATH_REAL) &&
+        UsbPdManager_IsApuReady() && UsbPd_ApuIf_IntAsserted() &&
+        prv_Expired(now, s_lastIntSvcMs, USBPD_APU_INT_SVC_MS))
+    {
+        s_lastIntSvcMs = now;
+        prv_ServiceIdleInt();
+    }
+
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
     {
-        switch (s_hof[i].state)
+        if (s_hof[i].state != USBPD_HOF_IDLE)
         {
-            case USBPD_HOF_PENDING:
-                prv_TryDispatch(i);
-                /* Never held forever. */
-                if ((s_hof[i].state == USBPD_HOF_PENDING) &&
-                    ((now - s_hof[i].tStartMs) > USBPD_HOF_MAX_MS))
-                {
-                    prv_Timeout(i, "dispatch");
-                }
-                break;
-
-            case USBPD_HOF_APU_BUSY:
-                if ((sint32)(now - s_hof[i].stubDeadlineMs) >= 0)
-                {
-                    if (s_apuMode == USBPD_APU_STUB_COMPLETE)
-                    {
-                        prv_Complete(i);
-                    }
-                    else
-                    {
-                        prv_Timeout(i, "APU stub");
-                    }
-                }
-                else if ((now - s_hof[i].tStartMs) > USBPD_HOF_MAX_MS)
-                {
-                    prv_Timeout(i, "watchdog");
-                }
-                break;
-
-            default:
-                break;  /* IDLE / RECOVERING / DONE settle synchronously */
+            prv_Step(i);
+        }
+        else
+        {
+            prv_RunReplay(i);
         }
     }
 }
@@ -513,9 +1294,7 @@ boolean UsbPd_Handoff_IsActive(void)
     uint8 i;
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
     {
-        if ((s_hof[i].state == USBPD_HOF_PENDING) ||
-            (s_hof[i].state == USBPD_HOF_APU_BUSY) ||
-            (s_hof[i].state == USBPD_HOF_RECOVERING))
+        if (s_hof[i].state != USBPD_HOF_IDLE)
         {
             return TRUE;
         }
@@ -529,8 +1308,28 @@ void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5)
     {
         return;
     }
-    prv_StartRequest(devIdx, payload5, 1u, TRUE);
+    prv_StartRequest(devIdx, payload5, 1u, TRUE, FALSE, FALSE,
+                     HPI_APU_RESULT_OK, "inject");
 }
+
+void UsbPd_Handoff_Apply(uint8 devIdx, const uint8 *payload5)
+{
+    if ((devIdx >= CYPD_DEVICE_COUNT) || (payload5 == NULL_PTR))
+    {
+        return;
+    }
+    prv_StartRequest(devIdx, payload5, 0u, FALSE, FALSE, FALSE,
+                     HPI_APU_RESULT_OK, "CLI apply");
+}
+
+void UsbPd_Handoff_SetApuPath(UsbPd_ApuPath_t path)
+{
+    s_path = path;
+    Debug_Printf("[HOF] APU path: %s\r\n",
+                 (path == USBPD_APU_PATH_REAL) ? "real (Type-1 to APU)" : "stub");
+}
+
+UsbPd_ApuPath_t UsbPd_Handoff_GetApuPath(void) { return s_path; }
 
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs)
 {
@@ -541,21 +1340,68 @@ void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs)
                  (unsigned)delayMs);
 }
 
+void UsbPd_Handoff_GetCfg(UsbPd_HofCfg_t *out)
+{
+    if (out != NULL_PTR)
+    {
+        *out = s_cfg;
+    }
+}
+
+void UsbPd_Handoff_SetCfg(const UsbPd_HofCfg_t *cfg)
+{
+    if (cfg == NULL_PTR)
+    {
+        return;
+    }
+    s_cfg = *cfg;
+    if (s_cfg.attempts == 0u)            { s_cfg.attempts = 1u; }
+    if (s_cfg.attemptTimeoutMs == 0u)    { s_cfg.attemptTimeoutMs = 1u; }
+    if (s_cfg.watchdogMs < 200u)         { s_cfg.watchdogMs = 200u; }
+    Debug_Printf("[HOF] cfg: %u x %u ms, watchdog %u ms, ready-wait %u ms\r\n",
+                 (unsigned)s_cfg.attempts, (unsigned)s_cfg.attemptTimeoutMs,
+                 (unsigned)s_cfg.watchdogMs, (unsigned)s_cfg.readyWaitMs);
+}
+
+void UsbPd_Handoff_GetTiming(uint8 mode, uint32 *pLastMs, uint32 *pMaxMs,
+                             uint32 *pCount)
+{
+    if (mode > APU_MODE_MAX)
+    {
+        return;
+    }
+    if (pLastMs != NULL_PTR) { *pLastMs = s_cfgLastMs[mode]; }
+    if (pMaxMs  != NULL_PTR) { *pMaxMs  = s_cfgMaxMs[mode]; }
+    if (pCount  != NULL_PTR) { *pCount  = s_cfgCount[mode]; }
+}
+
 void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out)
 {
+    const UsbPd_HofPort_t *h;
+
     if ((devIdx >= CYPD_DEVICE_COUNT) || (out == NULL_PTR))
     {
         return;
     }
-    out->state       = s_hof[devIdx].state;
-    memcpy(out->payload, s_hof[devIdx].payload, USBPD_HOF_PAYLOAD_LEN);
-    out->busy        = s_hof[devIdx].busy;
-    out->attempt     = s_hof[devIdx].attempt;
-    out->requests    = s_hof[devIdx].requests;
-    out->completions = s_hof[devIdx].completions;
-    out->timeouts    = s_hof[devIdx].timeouts;
-    out->elapsedMs   = (s_hof[devIdx].state == USBPD_HOF_IDLE)
-                       ? 0u : (Stm_GetTimeMs() - s_hof[devIdx].tStartMs);
+    h = &s_hof[devIdx];
+    out->state         = h->state;
+    memcpy(out->payload, h->payload, USBPD_HOF_PAYLOAD_LEN);
+    out->busy          = h->busy;
+    out->attempt       = h->attempt;
+    out->requests      = h->requests;
+    out->completions   = h->completions;
+    out->timeouts      = h->timeouts;
+    out->elapsedMs     = (h->state == USBPD_HOF_IDLE)
+                         ? 0u : (Stm_GetTimeMs() - h->tStartMs);
+    out->lastResult    = h->lastResult;
+    out->lastMode      = h->lastMode;
+    out->safeStep      = h->safeStep;
+    out->pdOwned       = h->pdOwned;
+    out->replayPending = h->replayPending;
+    out->naks          = h->naks;
+    out->rejects       = h->rejects;
+    out->apuOff        = h->apuOff;
+    out->aborts        = h->aborts;
 }
 
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void)   { return s_apuMode; }
@@ -566,15 +1412,28 @@ uint32              UsbPd_Handoff_GetApuDelayMs(void) { return s_apuDelayMs; }
 void UsbPd_Handoff_Init(void) { }
 void UsbPd_Handoff_OnRequest(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_OnTimeout(uint8 devIdx) { (void)devIdx; }
+void UsbPd_Handoff_OnDetach(uint8 devIdx) { (void)devIdx; }
+void UsbPd_Handoff_OnPdReset(uint8 devIdx) { (void)devIdx; }
+void UsbPd_Handoff_OnApuReady(boolean ready) { (void)ready; }
+void UsbPd_Handoff_OnS0Entry(void) { }
 void UsbPd_Handoff_Run(void) { }
 boolean UsbPd_Handoff_IsActive(void) { return FALSE; }
 void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5) { (void)devIdx; (void)payload5; }
+void UsbPd_Handoff_Apply(uint8 devIdx, const uint8 *payload5) { (void)devIdx; (void)payload5; }
 void UsbPd_Handoff_Capture(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_RunLive(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_Reconcile(uint8 devIdx) { (void)devIdx; }
 void UsbPd_Handoff_StartupReconcile(void) { }
+void UsbPd_Handoff_SetApuPath(UsbPd_ApuPath_t path) { (void)path; }
+UsbPd_ApuPath_t UsbPd_Handoff_GetApuPath(void) { return USBPD_APU_PATH_STUB; }
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs) { (void)mode; (void)delayMs; }
+void UsbPd_Handoff_GetCfg(UsbPd_HofCfg_t *out) { (void)out; }
+void UsbPd_Handoff_SetCfg(const UsbPd_HofCfg_t *cfg) { (void)cfg; }
+void UsbPd_Handoff_GetTiming(uint8 mode, uint32 *pLastMs, uint32 *pMaxMs, uint32 *pCount)
+{ (void)mode; (void)pLastMs; (void)pMaxMs; (void)pCount; }
 void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out) { (void)devIdx; (void)out; }
+const char *UsbPd_Handoff_ResultName(uint8 result) { (void)result; return "?"; }
+const char *UsbPd_Handoff_StateName(UsbPd_HofState_t state) { (void)state; return "?"; }
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void) { return USBPD_APU_STUB_COMPLETE; }
 uint32 UsbPd_Handoff_GetApuDelayMs(void) { return 0u; }
 

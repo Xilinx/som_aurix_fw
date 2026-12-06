@@ -22,6 +22,7 @@
 #include "SysMonitor.h"
 #include "UsbPd_Manager.h"
 #include "UsbPd_Handoff.h"
+#include "UsbPd_ApuIf.h"
 #include "Platform_PinCfg.h"
 #include "FwUpdate.h"
 #include "I2c_Master.h"
@@ -196,10 +197,14 @@ static void prv_CmdHelp(void)
         "              'usbpd e0 [port]' inject a canned 0xE0 hand-off,\r\n"
         "              'usbpd e0 live [port]' run the real PD payload,\r\n"
         "              'usbpd capture [port]' read-only hand-off snapshot,\r\n"
-        "              'usbpd apu complete|timeout [ms]' set the APU stub,\r\n"
-        "              'usbpd crossbar [0|1]' show/force the readiness gate,\r\n"
+        "              'usbpd apu real' send PD requests to the APU,\r\n"
+        "              'usbpd apu complete|timeout [ms]' use the APU stub,\r\n"
+        "              'usbpd apucfg [n ms wd ready]' APU timing params,\r\n"
+        "              'usbpd apustat [port]' APU status + configure times,\r\n"
+        "              'usbpd apply <port> <mode> [flip]' drive the APU,\r\n"
+        "              'usbpd crossbar [auto|0|1]' show/force Crossbar-Ready,\r\n"
         "              'usbpd reconcile [port]' re-read Busy and service it,\r\n"
-        "              'usbpd handoff' Phase 3 hand-off status)\r\n"
+        "              'usbpd handoff' hand-off status)\r\n"
         "  temp        APU temperature\r\n"
         "  uptime      Seconds since boot\r\n"
         "  version     Firmware version\r\n"
@@ -730,13 +735,19 @@ static void prv_CmdUsbPd(const char *args)
         }
     }
     {
-        /* usbpd apu complete|timeout [ms] : configure the APU stub. */
+        /* usbpd apu real              : real PD requests go to the APU (Type-1)
+         * usbpd apu complete|timeout [ms] : real PD requests go to the stub */
         const char *p = prv_StartsWith(args, "apu");
         if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
         {
             const char *q;
             UsbPd_ApuStubMode_t mode;
             p = prv_SkipSpaces(p);
+            if (prv_StartsWith(p, "real") != NULL_PTR)
+            {
+                UsbPd_Handoff_SetApuPath(USBPD_APU_PATH_REAL);
+                return;
+            }
             if ((q = prv_StartsWith(p, "complete")) != NULL_PTR)
             {
                 mode = USBPD_APU_STUB_COMPLETE;
@@ -747,7 +758,7 @@ static void prv_CmdUsbPd(const char *args)
             }
             else
             {
-                Debug_Print("  usage: usbpd apu complete|timeout [ms]\r\n");
+                Debug_Print("  usage: usbpd apu real | usbpd apu complete|timeout [ms]\r\n");
                 return;
             }
             q = prv_SkipSpaces(q);
@@ -755,31 +766,142 @@ static void prv_CmdUsbPd(const char *args)
                 uint32 ms = (*q != '\0') ? prv_Atoi(q)
                                          : UsbPd_Handoff_GetApuDelayMs();
                 UsbPd_Handoff_SetApuStub(mode, ms);
+                UsbPd_Handoff_SetApuPath(USBPD_APU_PATH_STUB);
             }
             return;
         }
     }
     {
-        /* usbpd crossbar [0|1] : force the crossbar-ready half of the gate
-         * (C8). With no arg, just print the current readiness. */
+        /* usbpd apucfg [attempts timeoutMs watchdogMs readyWaitMs] */
+        const char *p = prv_StartsWith(args, "apucfg");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            UsbPd_HofCfg_t c;
+            UsbPd_Handoff_GetCfg(&c);
+            p = prv_SkipSpaces(p);
+            if (*p != '\0')
+            {
+                c.attempts = (uint8)prv_Atoi(p);
+                while ((*p != ' ') && (*p != '\0')) { p++; }
+                p = prv_SkipSpaces(p);
+                if (*p != '\0') { c.attemptTimeoutMs = prv_Atoi(p); }
+                while ((*p != ' ') && (*p != '\0')) { p++; }
+                p = prv_SkipSpaces(p);
+                if (*p != '\0') { c.watchdogMs = prv_Atoi(p); }
+                while ((*p != ' ') && (*p != '\0')) { p++; }
+                p = prv_SkipSpaces(p);
+                if (*p != '\0') { c.readyWaitMs = prv_Atoi(p); }
+                UsbPd_Handoff_SetCfg(&c);
+                UsbPd_Handoff_GetCfg(&c);
+            }
+            Debug_Printf("  APU cfg: %u attempts x %u ms, watchdog %u ms, "
+                         "ready-wait %u ms\r\n", (unsigned)c.attempts,
+                         (unsigned)c.attemptTimeoutMs, (unsigned)c.watchdogMs,
+                         (unsigned)c.readyWaitMs);
+            return;
+        }
+    }
+    {
+        /* usbpd apustat [port] : live Type-5 read, counters, configure times */
+        const char *p = prv_StartsWith(args, "apustat");
+        if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
+        {
+            static const char *mn[] = { "Safe", "USB3", "DP4", "USB3+DP2", "USB4/TBT3" };
+            uint8 port = 0u;
+            uint8 st5 = 0u;
+            uint8 m;
+            UsbPd_ApuIfStats_t a;
+            p = prv_SkipSpaces(p);
+            if (*p != '\0') { port = (uint8)prv_Atoi(p); }
+            if (port >= CYPD_DEVICE_COUNT) { port = 0u; }
+            Debug_Printf("[APU 0x%02X] port %u  P15.5=%u  USBC_PD_INT=%u\r\n",
+                         (unsigned)UsbPd_ApuIf_Addr(port), (unsigned)port,
+                         (unsigned)UsbPdManager_IsApuReady(),
+                         (unsigned)UsbPd_ApuIf_IntAsserted());
+            if (UsbPd_ApuIf_ReadIntStatus(port, &st5) == I2C_OK)
+            {
+                Debug_Printf("  Type-5 = 0x%02X: crossbar=%u mailbox=%u xferErr=%u "
+                             "cmdDone=%u xbarChange=%u\r\n", (unsigned)st5,
+                             (unsigned)((st5 >> 7) & 1u), (unsigned)((st5 >> 3) & 1u),
+                             (unsigned)((st5 >> 2) & 1u), (unsigned)((st5 >> 1) & 1u),
+                             (unsigned)(st5 & 1u));
+            }
+            else
+            {
+                Debug_Print("  Type-5 read FAILED (APU target not answering)\r\n");
+            }
+            UsbPd_ApuIf_GetStats(port, &a);
+            Debug_Printf("  writes=%u wErr=%u reads=%u rErr=%u mailbox=%u errFlag=%u\r\n",
+                         (unsigned)a.writes, (unsigned)a.writeErrors,
+                         (unsigned)a.reads, (unsigned)a.readErrors,
+                         (unsigned)a.mailboxReads, (unsigned)a.errorFlags);
+            Debug_Printf("  last Type-3 = %02X %02X %02X\r\n",
+                         a.lastT3[0], a.lastT3[1], a.lastT3[2]);
+            Debug_Print("  APU configure time (Type-1 write -> Command Complete):\r\n");
+            for (m = 0u; m < 5u; m++)
+            {
+                uint32 last = 0u, mx = 0u, cnt = 0u;
+                UsbPd_Handoff_GetTiming(m, &last, &mx, &cnt);
+                Debug_Printf("    %-9s n=%u last=%u ms max=%u ms\r\n", mn[m],
+                             (unsigned)cnt, (unsigned)last, (unsigned)mx);
+            }
+            return;
+        }
+    }
+    {
+        /* usbpd apply <port> <mode> [flip] : drive the APU without a PD
+         * request (no PD writes), e.g. to measure the configure time. */
+        const char *p = prv_StartsWith(args, "apply");
+        if ((p != NULL_PTR) && (*p == ' '))
+        {
+            uint8 pl[USBPD_HOF_PAYLOAD_LEN] = { 0u, 0u, 0u, 0u, 0x01u };
+            uint8 port;
+            uint8 mode;
+            p = prv_SkipSpaces(p);
+            port = (uint8)prv_Atoi(p);
+            while ((*p != ' ') && (*p != '\0')) { p++; }
+            p = prv_SkipSpaces(p);
+            if ((*p == '\0') || (port >= CYPD_DEVICE_COUNT))
+            {
+                Debug_Print("  usage: usbpd apply <port> <mode 0..4> [flip]\r\n");
+                return;
+            }
+            mode = (uint8)prv_Atoi(p);
+            while ((*p != ' ') && (*p != '\0')) { p++; }
+            p = prv_SkipSpaces(p);
+            pl[1] = (uint8)((mode & 0x07u) | ((prv_Atoi(p) != 0u) ? 0x10u : 0u));
+            if (mode == 0u) { pl[4] = 0u; }
+            UsbPd_Handoff_Apply(port, pl);
+            return;
+        }
+    }
+    {
+        /* usbpd crossbar [auto|0|1] : show or force Crossbar-Ready */
         const char *p = prv_StartsWith(args, "crossbar");
         if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
         {
             p = prv_SkipSpaces(p);
-            if (*p != '\0')
+            if (prv_StartsWith(p, "auto") != NULL_PTR)
             {
-                UsbPdManager_SetCrossbarReady((boolean)(prv_Atoi(p) != 0));
+                UsbPdManager_SetCrossbarForce(0xFFu);
             }
-            Debug_Printf("  readiness gate: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
-                         (unsigned)UsbPdManager_IsApuReady(),
-                         (unsigned)UsbPdManager_IsApuCrossbarReady(),
-                         (unsigned)UsbPdManager_IsApuReadyForWrite());
+            else if (*p != '\0')
+            {
+                UsbPdManager_SetCrossbarForce((uint8)(prv_Atoi(p) != 0u));
+            }
+            for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+            {
+                Debug_Printf("  port %u: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
+                             (unsigned)i, (unsigned)UsbPdManager_IsApuReady(),
+                             (unsigned)UsbPdManager_IsApuCrossbarReady(i),
+                             (unsigned)UsbPdManager_IsApuReadyForWrite(i));
+            }
             return;
         }
     }
     {
-        /* usbpd reconcile [port] : re-read Busy+payload and service any stale
-         * outstanding request (C1/C6 manual trigger). */
+        /* usbpd reconcile [port] : re-read Busy+payload and service any
+         * outstanding request; with no port, run the startup check. */
         const char *p = prv_StartsWith(args, "reconcile");
         if ((p != NULL_PTR) && ((*p == ' ') || (*p == '\0')))
         {
@@ -799,26 +921,37 @@ static void prv_CmdUsbPd(const char *args)
     }
     if (prv_StrEq(args, "handoff"))
     {
-        Debug_Printf("[USBPD HANDOFF] APU stub: mode=%s delay=%u ms\r\n",
+        UsbPd_HofCfg_t c;
+        UsbPd_Handoff_GetCfg(&c);
+        Debug_Printf("[USBPD HANDOFF] APU path=%s (stub %s/%u ms), %u x %u ms, "
+                     "watchdog %u ms, ready-wait %u ms\r\n",
+                     (UsbPd_Handoff_GetApuPath() == USBPD_APU_PATH_REAL) ? "real" : "stub",
                      (UsbPd_Handoff_GetApuMode() == USBPD_APU_STUB_COMPLETE)
                          ? "complete" : "timeout",
-                     (unsigned)UsbPd_Handoff_GetApuDelayMs());
-        Debug_Printf("  readiness gate: P15.5=%u crossbar=%u -> write-ready=%u\r\n",
-                     (unsigned)UsbPdManager_IsApuReady(),
-                     (unsigned)UsbPdManager_IsApuCrossbarReady(),
-                     (unsigned)UsbPdManager_IsApuReadyForWrite());
+                     (unsigned)UsbPd_Handoff_GetApuDelayMs(),
+                     (unsigned)c.attempts, (unsigned)c.attemptTimeoutMs,
+                     (unsigned)c.watchdogMs, (unsigned)c.readyWaitMs);
         for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
         {
             UsbPd_HofStatus_t hs;
-            static const char *nm[] = { "IDLE", "PENDING", "APU_BUSY",
-                                        "RECOVERING", "DONE" };
             UsbPd_Handoff_GetStatus(i, &hs);
-            Debug_Printf("  Port %u: %-10s req=%u done=%u to=%u busy=%u "
-                         "payload=%02X %02X %02X %02X %02X (%u ms)\r\n",
-                         (unsigned)i,
-                         (hs.state <= USBPD_HOF_DONE) ? nm[hs.state] : "?",
+            Debug_Printf("  Port %u: %-10s gate P15.5=%u xbar=%u  APU mode=%u%s  "
+                         "last result=%s%s%s\r\n",
+                         (unsigned)i, UsbPd_Handoff_StateName(hs.state),
+                         (unsigned)UsbPdManager_IsApuReady(),
+                         (unsigned)UsbPdManager_IsApuCrossbarReady(i),
+                         (unsigned)hs.lastMode,
+                         (hs.lastMode == 0xFFu) ? "(unknown)" : "",
+                         UsbPd_Handoff_ResultName(hs.lastResult),
+                         hs.replayPending ? "  re-apply pending" : "",
+                         hs.safeStep ? "  (Safe step)" : "");
+            Debug_Printf("          req=%u ok=%u to=%u nak=%u rej=%u off=%u abort=%u "
+                         "busy=%u owned=%u payload=%02X %02X %02X %02X %02X (%u ms)\r\n",
                          (unsigned)hs.requests, (unsigned)hs.completions,
-                         (unsigned)hs.timeouts, (unsigned)hs.busy,
+                         (unsigned)hs.timeouts, (unsigned)hs.naks,
+                         (unsigned)hs.rejects, (unsigned)hs.apuOff,
+                         (unsigned)hs.aborts, (unsigned)hs.busy,
+                         (unsigned)hs.pdOwned,
                          hs.payload[0], hs.payload[1], hs.payload[2],
                          hs.payload[3], hs.payload[4], (unsigned)hs.elapsedMs);
         }

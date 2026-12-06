@@ -115,20 +115,26 @@ boolean UsbPdManager_IsBusy(void);
 boolean UsbPdManager_IsApuReady(void);
 
 /**
- * @brief TRUE when the APU crossbar reports ready (USB_PD_Status[5]).
- *        Phase 4 populates this from the real APU read-back; until then it
- *        defaults TRUE and can be forced from the CLI.
+ * @brief Last mirrored Crossbar-Ready of the APU target for @p devIdx
+ *        (PHY_Crossbar_Status / USB_PD_Status[5]), or the forced value.
+ *        No I2C; the hand-off reads the target fresh before every write.
  */
-boolean UsbPdManager_IsApuCrossbarReady(void);
+boolean UsbPdManager_IsApuCrossbarReady(uint8 devIdx);
 
 /**
- * @brief Full readiness gate before any APU write/retry: P15.5 (out of
- *        reset) AND crossbar-ready (USB_PD_Status[5]).
+ * @brief Readiness gate as last observed for @p devIdx: P15.5 (out of
+ *        reset) AND Crossbar-Ready.
  */
-boolean UsbPdManager_IsApuReadyForWrite(void);
+boolean UsbPdManager_IsApuReadyForWrite(uint8 devIdx);
 
-/** @brief Force the crossbar-ready flag (gate testing). */
-void UsbPdManager_SetCrossbarReady(boolean ready);
+/** @brief Force Crossbar-Ready to 0/1 (gate testing) or APU_CROSSBAR_AUTO. */
+void UsbPdManager_SetCrossbarForce(uint8 value);
+
+/**
+ * @brief The system entered S0 (called by the CPU3 loop on the transition):
+ *        the PD state is re-read and the desired APU state re-applied.
+ */
+void UsbPdManager_OnS0Entry(void);
 
 /** Diagnostics snapshot for the 'usbpd int' CLI command. */
 typedef struct

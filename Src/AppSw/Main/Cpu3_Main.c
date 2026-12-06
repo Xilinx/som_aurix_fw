@@ -70,6 +70,10 @@ void core3_main(void)
     g_ipcShared.cpu3Ready = TRUE;
     __dsync();
 
+#if !defined(TARGET_EVAL_BOARD) && (USBPD_FEATURE_ENABLE == 1u)
+    boolean wasOn = FALSE;
+#endif
+
     for (;;)
     {
 #if !defined(TARGET_EVAL_BOARD) && (USBPD_FEATURE_ENABLE == 1u)
@@ -78,7 +82,16 @@ void core3_main(void)
          * Do not call PowerManager_GetState() — that static lives with CPU1. */
         if (g_ipcShared.pmc.pmState == (uint32)PM_STATE_ON)
         {
+            if (!wasOn)
+            {
+                UsbPdManager_OnS0Entry();
+            }
             UsbPdManager_Run();
+            wasOn = TRUE;
+        }
+        else
+        {
+            wasOn = FALSE;
         }
 
         /* Adaptive wait: 50 ms when idle, 5 ms while a transaction is open,

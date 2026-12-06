@@ -16,6 +16,7 @@
 #include "UsbPd_ApuProxy.h"
 #include "UsbPd_Hpd.h"
 #include "UsbPd_Handoff.h"
+#include "UsbPd_ApuIf.h"
 #include "I2c_Slave.h"
 #include "NvLog.h"
 #include "Stm_Timer.h"
@@ -51,11 +52,6 @@ static uint32             s_maxLatencyUs  = 0u;
 static uint8              s_busyHold    = 0u;      /* fast-cadence countdown */
 static boolean            s_apuReady    = FALSE;   /* P15.5 high: APU out of reset */
 static boolean            s_apuReadyPrev = FALSE;
-/* Crossbar-Ready half of the readiness gate (USB_PD_Status[5]). The real
- * read-back from the APU is wired in Phase 4 with the APU I2C layer; until
- * then this defaults TRUE ("assume ready") so the existing real-0xE0 path is
- * unchanged, and can be forced from the CLI for gate testing. */
-static boolean            s_crossbarReady = TRUE;
 static boolean            s_apuIntPrev   = FALSE;  /* P10.8 last level */
 
 /* ================================================================== */
@@ -137,24 +133,26 @@ static boolean prv_ConsumeIntr(void)
     return TRUE;
 }
 
-/* Track the two APU-side signals that share OGU3. In Phase 2 they are only
- * decoded and traced; the APU command path that consumes P10.8 and the
- * request replay gated on P15.5 are built in later phases. */
+/* Track the two APU-side signals that share OGU3. P15.5 edges drive the
+ * hand-off (APU mode unknown, re-apply on ready); P10.8 is consumed by the
+ * hand-off itself while a command is on the APU. */
 static void prv_UpdateApuSignals(void)
 {
     boolean rst    = prv_PinHigh(&PIN_APU_RESET_IN_L);  /* high = out of reset */
-    boolean apuInt = prv_PinHigh(&PIN_USBC_PD_INT);     /* high = cmd complete */
+    boolean apuInt = prv_PinHigh(&PIN_USBC_PD_INT);     /* high = APU source pending */
 
     s_apuReady = rst;
-    if (rst && !s_apuReadyPrev)
+    if (rst != s_apuReadyPrev)
     {
-        Debug_Print("[USBPD] APU ready (P15.5 high)\r\n");
+        Debug_Printf("[USBPD] APU %s (P15.5 %s)\r\n", rst ? "ready" : "in reset",
+                     rst ? "high" : "low");
+        UsbPd_Handoff_OnApuReady(rst);
     }
     s_apuReadyPrev = rst;
 
     if (apuInt && !s_apuIntPrev)
     {
-        Debug_Print("[USBPD] APU cmd-complete edge (P10.8)\r\n");
+        Debug_Print("[USBPD] APU USBC_PD_INT edge (P10.8)\r\n");
     }
     s_apuIntPrev = apuInt;
 }
@@ -185,10 +183,24 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
     switch (ev->code)
     {
         case HPI_EVT_RESET_COMPLETE:
-            /* The controller rebooted on its own; its HPI setup is gone. */
+            /* The controller rebooted on its own: its HPI setup and its view
+             * of any hand-off are gone. Abandon the request (no result, Busy
+             * untouched), drop HPD, re-init, then re-read the PD. */
             Debug_Printf("[USBPD %s] RESET_COMPLETE - controller rebooted, "
                          "re-running HPI init\r\n", name);
+            UsbPd_Handoff_OnPdReset(devIdx);
+            UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);
             (void)Cypd_HpiInit(devIdx);
+            {
+                uint16 mode = 0u;
+                if (Cypd_ReadDeviceMode(devIdx, &mode) == CYPD_OK)
+                {
+                    Debug_Printf("[USBPD %s] after reset: DEVICE_MODE=0x%04X (%s)\r\n",
+                                 name, (unsigned)mode,
+                                 Cypd_ImageName(Cypd_DecodeImage(mode)));
+                }
+            }
+            UsbPd_Handoff_Reconcile(devIdx);
             break;
 
         case HPI_EVT_QUEUE_OVERFLOW:
@@ -214,6 +226,7 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
             s_portState[devIdx] = USBPD_PORT_DETACHED;
             Debug_Printf("[USBPD %s] Type-C DISCONNECT\r\n", name);
             UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);  /* drop HPD */
+            UsbPd_Handoff_OnDetach(devIdx);
             {
                 uint32 nvData[4] = { devIdx, USBPD_PORT_DETACHED, 0u, 0u };
                 NvLog_Write(NVLOG_EVT_USBPD_DETACH, NVLOG_SRC_USBPD,
@@ -269,8 +282,8 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
             UsbPd_Handoff_OnRequest(devIdx);
             break;
 
-        /* AMD embedded event 0xC0: the PD's WAIT_EC timer expired. Phase 3
-         * runs the recovery path and clears busy. */
+        /* AMD embedded event 0xC0: the PD's WAIT_EC timer expired. The EC
+         * keeps any request running and re-checks Busy when it finishes. */
         case HPI_EVT_AMD_APU_TIMEOUT:
             Debug_Printf("[USBPD %s] AMD 0xC0 APU-wait timeout (event dataLen=%u)\r\n",
                          name, (unsigned)ev->dataLen);
@@ -384,6 +397,10 @@ void UsbPdManager_Init(void)
 
     uint8 i;
 
+    /* Sample P15.5 / P10.8 once so the startup reconcile knows whether the
+     * APU is out of reset. */
+    prv_UpdateApuSignals();
+
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
     {
         s_portState[i]        = USBPD_PORT_DETACHED;
@@ -396,10 +413,9 @@ void UsbPdManager_Init(void)
         (void)prv_BringUpDevice(i);
     }
 
-    /* If a PD controller already has Busy=1 at EC startup, the outstanding
-     * request is stale (it predates this EC boot). Service it so the APU is
-     * returned to a known state and Busy is cleared - covers an EC crash +
-     * restart while a hand-off was in flight. */
+    /* A Busy=1 found at EC startup predates this EC boot and is stale: the
+     * EC returns the APU to Safe (or reports APU_OFF), writes a non-zero
+     * result and clears Busy. */
     UsbPd_Handoff_StartupReconcile();
 }
 
@@ -445,9 +461,9 @@ void UsbPdManager_Run(void)
     {
         for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
         {
-            if (!s_devPresent[i])
+            if (!s_devPresent[i] && prv_BringUpDevice(i))
             {
-                (void)prv_BringUpDevice(i);
+                UsbPd_Handoff_Reconcile(i);
             }
         }
     }
@@ -623,24 +639,33 @@ boolean UsbPdManager_IsApuReady(void)
     return s_apuReady;
 }
 
-boolean UsbPdManager_IsApuCrossbarReady(void)
+boolean UsbPdManager_IsApuCrossbarReady(uint8 devIdx)
 {
-    return s_crossbarReady;
+    return UsbPd_ApuIf_GetCrossbarMirror(devIdx);
 }
 
-/* Full readiness gate before any APU write/retry: the APU must be out of
- * reset (P15.5) AND its crossbar must be ready (USB_PD_Status[5]). The EC
- * previously gated on P15.5 alone. */
-boolean UsbPdManager_IsApuReadyForWrite(void)
+boolean UsbPdManager_IsApuReadyForWrite(uint8 devIdx)
 {
-    return (boolean)(s_apuReady && s_crossbarReady);
+    return (boolean)(s_apuReady && UsbPd_ApuIf_GetCrossbarMirror(devIdx));
 }
 
-void UsbPdManager_SetCrossbarReady(boolean ready)
+void UsbPdManager_SetCrossbarForce(uint8 value)
 {
-    s_crossbarReady = ready;
-    Debug_Printf("[USBPD] crossbar-ready forced to %u (USB_PD_Status[5])\r\n",
-                 (unsigned)ready);
+    UsbPd_ApuIf_SetCrossbarForce(value);
+    if (UsbPd_ApuIf_GetCrossbarForce() == APU_CROSSBAR_AUTO)
+    {
+        Debug_Print("[USBPD] crossbar-ready: auto (read from the APU)\r\n");
+    }
+    else
+    {
+        Debug_Printf("[USBPD] crossbar-ready forced to %u\r\n",
+                     (unsigned)UsbPd_ApuIf_GetCrossbarForce());
+    }
+}
+
+void UsbPdManager_OnS0Entry(void)
+{
+    UsbPd_Handoff_OnS0Entry();
 }
 
 void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
@@ -681,9 +706,10 @@ void    UsbPdManager_IntrNotify(void) { }
 boolean UsbPdManager_IntrPending(void) { return FALSE; }
 boolean UsbPdManager_IsBusy(void) { return FALSE; }
 boolean UsbPdManager_IsApuReady(void) { return FALSE; }
-boolean UsbPdManager_IsApuCrossbarReady(void) { return FALSE; }
-boolean UsbPdManager_IsApuReadyForWrite(void) { return FALSE; }
-void    UsbPdManager_SetCrossbarReady(boolean ready) { (void)ready; }
+boolean UsbPdManager_IsApuCrossbarReady(uint8 devIdx) { (void)devIdx; return FALSE; }
+boolean UsbPdManager_IsApuReadyForWrite(uint8 devIdx) { (void)devIdx; return FALSE; }
+void    UsbPdManager_SetCrossbarForce(uint8 value) { (void)value; }
+void    UsbPdManager_OnS0Entry(void) { }
 void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out != NULL_PTR) { memset(out, 0, sizeof(*out)); }

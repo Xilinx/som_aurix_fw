@@ -1,28 +1,33 @@
 /**
  * @file    UsbPd_Handoff.h
- * @brief   Phase 3: the 0xE0 PD-to-EC hand-off state machine, with the APU
- *          stubbed.
+ * @brief   The 0xE0 PD-to-EC hand-off: one request record per PD port, driving
+ *          the APU crossbar over I2C and reporting back to the PD.
  *
  * WHAT THIS MODULE DOES
  * ---------------------
- * When the PD controller finishes building the 5-byte Type-1 APU payload it
- * raises the AMD embedded event 0xE0 (HPI_EVT_AMD_APU_REQUEST) and sets its
- * MUX-busy byte. In the agreed "EC in the middle" architecture the EC must:
+ * When the PD controller has built the 5-byte Type-1 APU payload it writes it
+ * to PORT_USER_REGS (0x1038), sets Busy (0x103D = 1) and raises the AMD event
+ * 0xE0. The EC is the only I2C master, so it:
  *
- *   1. read the 5-byte payload + busy from PORT_USER_REGS (0x1038 / 0x103D),
- *   2. forward the payload to the APU,
- *   3. clear busy (write 0 to 0x103D) once the APU completes or the EC has
- *      finished its recovery - busy clear means "EC ready for the next
- *      request", never "APU update succeeded".
+ *   1. reads payload + Busy (0x1038..0x103D),
+ *   2. waits until the APU is out of reset (P15.5) and its crossbar is ready
+ *      (PHY_Crossbar_Status / USB_PD_Status[5]),
+ *   3. writes the payload to the APU target (Type-1, Index set by the EC),
+ *      inserting a Safe command first when the mode changes,
+ *   4. waits for USBC_PD_INT and reads Type-5 then Type-3 for the command
+ *      status, retrying a bounded number of times,
+ *   5. writes the result byte (0x103F) and then clears Busy (0x103D = 0).
+ *      Only the EC clears Busy. Busy clear means "EC finished", the result
+ *      byte says whether the APU was updated.
  *
- * Phase 3 implements steps 1 and 3 for real, and step 2 against a STUB: a
- * fake APU that returns Complete or Timeout after a configurable delay. The
- * real APU I2C write (0x54 / 0x58, Type-1) is Phase 4 and replaces only the
- * dispatch call - the 0xE0 decode, request record and busy-clear are final.
+ * Other inputs: Type-C detach aborts a request after the current attempt and
+ * drives the APU to Safe; a PD reset (0x80) abandons the request without
+ * touching result/Busy; an APU that is off or not ready completes the request
+ * with result APU_OFF and the latest desired state is re-applied once the APU
+ * is ready (S0 entry / P15.5 rising edge).
  *
  * All of this runs on CPU3 (the sole I2C0 master); no I2C runs in interrupt
- * context. The 0xC0 event (the PD's own WAIT_EC timer expiring) drives the
- * same recovery path.
+ * context. A stub APU path is kept for bench tests without an APU.
  */
 
 #ifndef USBPD_HANDOFF_H
@@ -32,6 +37,13 @@
 
 #define USBPD_HOF_PAYLOAD_LEN   5u
 
+/** Where real PD requests are sent. Injected test requests always use the stub. */
+typedef enum
+{
+    USBPD_APU_PATH_REAL = 0,        /* Type-1 write to the APU target      */
+    USBPD_APU_PATH_STUB = 1,        /* fake APU, outcome set by the CLI    */
+} UsbPd_ApuPath_t;
+
 /** APU stub outcome (CLI-configurable). */
 typedef enum
 {
@@ -39,14 +51,14 @@ typedef enum
     USBPD_APU_STUB_TIMEOUT  = 1,    /* stub reports a timeout        */
 } UsbPd_ApuStubMode_t;
 
-/** Per-port hand-off state (see the Phase 3 state diagram). */
+/** Per-port hand-off state. */
 typedef enum
 {
     USBPD_HOF_IDLE = 0,     /* no request                                     */
-    USBPD_HOF_PENDING,      /* 0xE0 read, busy=1, held until APU is ready     */
-    USBPD_HOF_APU_BUSY,     /* dispatched to the APU (stub), awaiting result  */
-    USBPD_HOF_RECOVERING,   /* timeout path: EC recovering before busy clear  */
-    USBPD_HOF_DONE,         /* completed, busy cleared (transient)            */
+    USBPD_HOF_PENDING,      /* request held until the APU is ready / free     */
+    USBPD_HOF_APU_BUSY,     /* Type-1 written, waiting for the command status */
+    USBPD_HOF_RECOVERING,   /* between a failed attempt and the retry         */
+    USBPD_HOF_DONE,         /* completed, result written (transient)          */
 } UsbPd_HofState_t;
 
 /** Diagnostics snapshot for one port. */
@@ -57,12 +69,30 @@ typedef struct
     uint8   busy;
     uint8   attempt;
     uint32  requests;       /* 0xE0 (and injected) seen            */
-    uint32  completions;    /* stub Complete outcomes              */
-    uint32  timeouts;       /* stub Timeout / 0xC0 outcomes        */
+    uint32  completions;    /* finished with result OK             */
+    uint32  timeouts;       /* finished with result TIMEOUT        */
     uint32  elapsedMs;      /* time since the current request began */
+    uint8   lastResult;     /* result byte of the last finished request */
+    uint8   lastMode;       /* mode last completed on the APU, 0xFF unknown */
+    boolean safeStep;       /* current command is the inserted Safe step */
+    boolean pdOwned;        /* the PD waits on this request (Busy=1)      */
+    boolean replayPending;  /* desired state to apply once the APU is ready */
+    uint32  naks;
+    uint32  rejects;
+    uint32  apuOff;
+    uint32  aborts;
 } UsbPd_HofStatus_t;
 
-/** @brief Reset all per-port records and the stub. */
+/** Timing parameters (build defaults, adjustable at run time). */
+typedef struct
+{
+    uint8   attempts;           /* APU command attempts per request        */
+    uint32  attemptTimeoutMs;   /* per-attempt wait for Command Complete   */
+    uint32  watchdogMs;         /* whole-request bound while the PD waits  */
+    uint32  readyWaitMs;        /* wait for Crossbar-Ready before APU_OFF  */
+} UsbPd_HofCfg_t;
+
+/** @brief Reset all per-port records, timing parameters and the stub. */
 void UsbPd_Handoff_Init(void);
 
 /**
@@ -72,14 +102,30 @@ void UsbPd_Handoff_Init(void);
 void UsbPd_Handoff_OnRequest(uint8 devIdx);
 
 /**
- * @brief 0xC0 from the PD on device @p devIdx: its WAIT_EC timer expired;
- *        the EC recovers and clears busy.
+ * @brief 0xC0 from the PD on device @p devIdx: its WAIT_EC timer expired.
+ *        An active request keeps running; Busy ownership is re-checked when
+ *        it finishes.
  */
 void UsbPd_Handoff_OnTimeout(uint8 devIdx);
 
+/** @brief Type-C detach on @p devIdx: abort after the current attempt, go Safe. */
+void UsbPd_Handoff_OnDetach(uint8 devIdx);
+
 /**
- * @brief Advance the state machine and the APU-stub timers. Call once per
- *        USB-PD service pass (from UsbPdManager_Run()).
+ * @brief PD controller reset (0x80) on @p devIdx, before its HPI re-init:
+ *        abandon any request without writing result or Busy, drive Safe.
+ */
+void UsbPd_Handoff_OnPdReset(uint8 devIdx);
+
+/** @brief APU out-of-reset (P15.5) edge. Rising: re-apply desired state. */
+void UsbPd_Handoff_OnApuReady(boolean ready);
+
+/** @brief System entered S0: re-read every port and re-apply desired state. */
+void UsbPd_Handoff_OnS0Entry(void);
+
+/**
+ * @brief Advance the state machines. Call once per USB-PD service pass
+ *        (from UsbPdManager_Run()).
  */
 void UsbPd_Handoff_Run(void);
 
@@ -90,52 +136,65 @@ boolean UsbPd_Handoff_IsActive(void);
 
 /**
  * @brief Inject a 0xE0 with a canned 5-byte payload, with no PD needed.
- *        Used by 'usbpd e0' and the self-test. Injected requests bypass the
- *        APU-ready gate and skip the real busy-clear I2C write.
+ *        Used by 'usbpd e0' and the self-test. Injected requests always use
+ *        the APU stub, bypass the readiness gate and skip all PD writes.
  */
 void UsbPd_Handoff_InjectRequest(uint8 devIdx, const uint8 *payload5);
 
 /**
+ * @brief Apply a payload to the APU through the normal path (readiness gate,
+ *        Safe-first, retries) without a PD request. No PD writes. Used to
+ *        measure the APU configure time from the CLI.
+ */
+void UsbPd_Handoff_Apply(uint8 devIdx, const uint8 *payload5);
+
+/**
  * @brief Read-only diagnostic snapshot of one controller's hand-off context:
- *        the raw 5-byte payload + busy from 0x1038/0x103D (decoded against the
- *        AMD 40-bit Type-1 bitmap), plus TYPE_C/PD/ALT_MODE/VBUS for
- *        correlation and the current state-machine + stub settings. Does NOT
- *        start a request and writes nothing to the PD. Safe any time.
+ *        the raw 5-byte payload + busy + result from 0x1038..0x103F (decoded
+ *        against the Type-1 bitmap), TYPE_C/PD/ALT_MODE/VBUS for correlation,
+ *        and the current state-machine settings. Writes nothing.
  */
 void UsbPd_Handoff_Capture(uint8 devIdx);
 
 /**
- * @brief Run the REAL PD payload through the state machine on demand.
- *
- * Captures the context (see UsbPd_Handoff_Capture), then reads the actual
- * payload + busy from 0x1038/0x103D. If busy == 1 it starts a real request
- * (APU stubbed, but the busy-clear I2C write to the PD is real, exactly as a
- * real 0xE0 would behave). If busy == 0 it reports "no pending request" and
- * dispatches nothing. Unlike UsbPd_Handoff_InjectRequest this uses the bytes
- * the PD actually placed in its registers, not a canned payload.
+ * @brief Run the REAL PD payload through the state machine on demand: if
+ *        Busy == 1 a normal request is started, otherwise nothing is done.
  */
 void UsbPd_Handoff_RunLive(uint8 devIdx);
 
 /**
  * @brief Re-read payload + Busy for one port and reconcile the EC view with
  *        the PD. Call after an event the EC may have missed or mis-read (I2C
- *        timeout / bus reinit / 0xC0 / APU reset / S-state exit). If Busy==1
- *        with no active request, the outstanding request is serviced.
+ *        timeout / bus reinit / 0xC0 / PD re-init). If Busy==1 with no active
+ *        request, the outstanding request is serviced.
  */
 void UsbPd_Handoff_Reconcile(uint8 devIdx);
 
 /**
- * @brief Startup reconcile (C6): for every port, clear a stale Busy left over
- *        from before this EC boot by servicing the outstanding request. Call
- *        once from the manager init after the PD devices are brought up.
+ * @brief Startup: a Busy=1 found at EC boot is stale. The EC returns the APU
+ *        to Safe (or reports APU_OFF if the APU is in reset), writes a
+ *        non-zero result and clears Busy. Call once after the PD bring-up.
  */
 void UsbPd_Handoff_StartupReconcile(void);
+
+void            UsbPd_Handoff_SetApuPath(UsbPd_ApuPath_t path);
+UsbPd_ApuPath_t UsbPd_Handoff_GetApuPath(void);
 
 /** @brief Configure the APU stub outcome and delay (ms). */
 void UsbPd_Handoff_SetApuStub(UsbPd_ApuStubMode_t mode, uint32 delayMs);
 
+void UsbPd_Handoff_GetCfg(UsbPd_HofCfg_t *out);
+void UsbPd_Handoff_SetCfg(const UsbPd_HofCfg_t *cfg);
+
+/** @brief Measured APU configure time (Type-1 write to Command Complete). */
+void UsbPd_Handoff_GetTiming(uint8 mode, uint32 *pLastMs, uint32 *pMaxMs,
+                             uint32 *pCount);
+
 /** @brief Read back the per-port status (NULL-safe). */
 void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out);
+
+const char *UsbPd_Handoff_ResultName(uint8 result);
+const char *UsbPd_Handoff_StateName(UsbPd_HofState_t state);
 
 /** @brief Current stub mode / delay, for the CLI. */
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void);

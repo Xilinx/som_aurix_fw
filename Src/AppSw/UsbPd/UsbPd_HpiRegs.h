@@ -72,11 +72,21 @@
 /*
  * AMD APU handoff sub-fields inside PORT_USER_REGS (port 0 base 0x1038).
  * Bytes 0-4 carry the 5-byte Type-1 payload; byte 5 is the MUX-busy flag.
- * Byte 6 (0x103E) appears only in a draft table and is NOT agreed, so we do
- * not use it. Bytes 6-23 remain reserved.
+ * Byte 6 (0x103E) is not used. Byte 7 (0x103F) is the EC result, written
+ * before Busy is cleared. Bytes 8-23 remain reserved.
  */
 #define HPI_REG_APU_DATA            0x1038u  /* 5-byte Type-1 payload       */
 #define HPI_REG_APU_MUX_BUSY        0x103Du  /* 1 = request pending         */
+#define HPI_REG_APU_RESULT          0x103Fu  /* EC result, 0 = OK           */
+
+/* EC result codes in byte 7. 0 = OK, non-zero = failed; the PD returns to
+ * Safe on any non-zero value. The non-zero values are provisional until the
+ * PD firmware table is agreed. */
+#define HPI_APU_RESULT_OK           0x00u
+#define HPI_APU_RESULT_NAK          0x01u   /* APU target did not ACK       */
+#define HPI_APU_RESULT_TIMEOUT      0x02u   /* no Command Complete in time  */
+#define HPI_APU_RESULT_REJECT       0x03u   /* refused / aborted / invalid  */
+#define HPI_APU_RESULT_APU_OFF      0x04u   /* APU in reset or not ready    */
 
 /* ---------------------------------------------------------------------- */
 /*  Helper: turn a port-0 address into the address for a given port.      */

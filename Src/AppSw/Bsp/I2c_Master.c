@@ -756,14 +756,16 @@ I2c_Status_t I2cMaster_ApmlReadByte(uint8 addr7bit, uint8 regAddr, uint8 *pData)
     return st;
 }
 
-I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
-                                    uint8 regAddr, uint8 *pData)
+I2c_Status_t I2cMaster_ReadCmd8_Bus(uint8 busIdx, uint8 addr7bit,
+                                    uint8 cmd, uint8 *pBuf, uint16 len)
 {
     IfxI2c_I2c *bus;
     IfxI2c_I2c_deviceConfig devCfg;
     IfxI2c_I2c_Device dev;
     I2c_Status_t st;
 
+    if ((pBuf == NULL_PTR) || (len == 0u) || (busIdx > 1u))
+        return I2C_ERR_BUS_BUSY;
     if (!prv_WaitBusIdle(busIdx, I2C_MASTER_TIMEOUT_MS))
         return I2C_ERR_BUS_BUSY;
     bus = (busIdx == 0u) ? &s_i2cHandle : &s_i2c1Handle;
@@ -773,13 +775,19 @@ I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
     IfxI2c_I2c_initDevice(&dev, &devCfg);
 
     prv_LockBusForMaster(busIdx, &dev);
-    st = prv_Write2Bounded(&dev, (volatile uint8 *)&regAddr, 1);
+    st = prv_Write2Bounded(&dev, (volatile uint8 *)&cmd, 1);
     if (st != I2C_OK)
     {
         prv_UnlockBus(busIdx);
         return st;
     }
-    st = prv_Read2Bounded(&dev, (volatile uint8 *)pData, 1);
+    st = prv_Read2Bounded(&dev, (volatile uint8 *)pBuf, (Ifx_SizeT)len);
     prv_UnlockBus(busIdx);
     return st;
+}
+
+I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
+                                    uint8 regAddr, uint8 *pData)
+{
+    return I2cMaster_ReadCmd8_Bus(busIdx, addr7bit, regAddr, pData, 1u);
 }

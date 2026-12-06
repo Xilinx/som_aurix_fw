@@ -72,6 +72,14 @@ I2c_Status_t I2cMaster_ApmlReadByte(uint8 addr7bit, uint8 regAddr, uint8 *pData)
  */
 I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
                                     uint8 regAddr, uint8 *pData);
+
+/**
+ * @brief Write one command byte, repeated-START, then read len bytes.
+ *        This is the APU USB-PD I2C target read format (Guide 57239
+ *        Figure 4): Type-3 = 80h/3 bytes, Type-4 = A0h/4, Type-5 = A2h/1.
+ */
+I2c_Status_t I2cMaster_ReadCmd8_Bus(uint8 busIdx, uint8 addr7bit,
+                                    uint8 cmd, uint8 *pBuf, uint16 len);
 /**
  * @brief Reinitialise an I2C peripheral to recover from a stuck bus.
  * @param busIdx  0 = I2C0 (CYPD/HPI), 1 = I2C1 (APML/SB-TSI)
