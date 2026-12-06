@@ -183,9 +183,12 @@ void Eru_FaultIsr_Init(void)
     /* ==================================================================
      * USB-C PD / APU signals -> OGU3 -> SCUERU3 -> CPU3
      *
-     *   ERUIN0  P10.7  PD ALERT#        falling edge (wired-OR, active low)
-     *   ERUIN1  P10.8  APU USBC_PD_INT  rising edge  (active high, cmd done)
-     *   ERUIN4  P15.5  APU_RESET_IN_L   both edges   (APU-ready tracking)
+     *   ERU ch0  REQ0C  P10.7  PD ALERT#        falling edge (wired-OR, active low)
+     *   ERU ch1  REQ1C  P10.8  APU USBC_PD_INT  rising edge  (active high)
+     *   ERU ch4  REQ4D  P15.5  APU_RESET_IN_L   both edges   (APU-ready tracking)
+     *
+     * These pins are on input C/C/D of their channels, not input A (A is
+     * P15.4 / P14.3 / P33.7), so the selection comes from the pin map.
      *
      * Only one OGU is spare: OGU0/1/2 serve CARRIER_HOT, THERMTRIP# and
      * WD_STROBE#. The three low-rate USB-C inputs are therefore OR-combined
@@ -196,7 +199,7 @@ void Eru_FaultIsr_Init(void)
      * from Eru_PdAlertIsr_Attach() once its handler is installed.
      * ================================================================== */
     IfxScuEru_selectExternalInput(IfxScuEru_InputChannel_0,
-                                  IfxScuEru_ExternalInputSelection_0);
+                                  (IfxScuEru_ExternalInputSelection)IfxScu_REQ0C_P10_7_IN.select);
     IfxScuEru_enableFallingEdgeDetection(IfxScuEru_InputChannel_0);
     IfxScuEru_disableRisingEdgeDetection(IfxScuEru_InputChannel_0);
     IfxScuEru_enableTriggerPulse(IfxScuEru_InputChannel_0);
@@ -204,7 +207,7 @@ void Eru_FaultIsr_Init(void)
                              IfxScuEru_OutputChannel_3);
 
     IfxScuEru_selectExternalInput(IfxScuEru_InputChannel_1,
-                                  IfxScuEru_ExternalInputSelection_0);
+                                  (IfxScuEru_ExternalInputSelection)IfxScu_REQ1C_P10_8_IN.select);
     IfxScuEru_enableRisingEdgeDetection(IfxScuEru_InputChannel_1);
     IfxScuEru_disableFallingEdgeDetection(IfxScuEru_InputChannel_1);
     IfxScuEru_enableTriggerPulse(IfxScuEru_InputChannel_1);
@@ -212,7 +215,7 @@ void Eru_FaultIsr_Init(void)
                              IfxScuEru_OutputChannel_3);
 
     IfxScuEru_selectExternalInput(IfxScuEru_InputChannel_4,
-                                  IfxScuEru_ExternalInputSelection_0);
+                                  (IfxScuEru_ExternalInputSelection)IfxScu_REQ4D_P15_5_IN.select);
     IfxScuEru_enableRisingEdgeDetection(IfxScuEru_InputChannel_4);
     IfxScuEru_enableFallingEdgeDetection(IfxScuEru_InputChannel_4);
     IfxScuEru_enableTriggerPulse(IfxScuEru_InputChannel_4);

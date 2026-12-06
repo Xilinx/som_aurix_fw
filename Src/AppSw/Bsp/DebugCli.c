@@ -193,7 +193,7 @@ static void prv_CmdHelp(void)
         "  fusa        FUSA_SPI register dump\r\n"
         "  bist        POST/BIST status\r\n"
         "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
-        "              'usbpd dump' snapshot, 'usbpd int' ERU stats,\r\n"
+        "              'usbpd dump' snapshot, 'usbpd int [reset]' ERU stats,\r\n"
         "              'usbpd e0 [port]' inject a canned 0xE0 hand-off,\r\n"
         "              'usbpd e0 live [port]' run the real PD payload,\r\n"
         "              'usbpd capture [port]' read-only hand-off snapshot,\r\n"
@@ -661,6 +661,12 @@ static void prv_CmdUsbPd(const char *args)
     if (prv_StrEq(args, "dump"))
     {
         prv_CmdUsbPdDump();
+        return;
+    }
+    if (prv_StrEq(args, "int reset"))
+    {
+        UsbPdManager_ResetIntrStats();
+        Debug_Print("  ERU edge count and latency statistics cleared\r\n");
         return;
     }
     if (prv_StrEq(args, "int"))

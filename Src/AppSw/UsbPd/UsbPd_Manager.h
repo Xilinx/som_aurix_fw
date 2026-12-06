@@ -148,6 +148,9 @@ typedef struct
     boolean apuIntLevel;    /* P10.8 level: APU command-complete line    */
 } UsbPd_IntrStats_t;
 
+/** @brief Zero the edge count and latency statistics. */
+void UsbPdManager_ResetIntrStats(void);
+
 /** @brief Fill @p out with the current interrupt-path statistics. */
 void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out);
 

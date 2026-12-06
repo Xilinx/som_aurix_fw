@@ -668,6 +668,13 @@ void UsbPdManager_OnS0Entry(void)
     UsbPd_Handoff_OnS0Entry();
 }
 
+void UsbPdManager_ResetIntrStats(void)
+{
+    s_intrCount     = 0u;
+    s_lastLatencyUs = 0u;
+    s_maxLatencyUs  = 0u;
+}
+
 void UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out == NULL_PTR)
@@ -710,6 +717,7 @@ boolean UsbPdManager_IsApuCrossbarReady(uint8 devIdx) { (void)devIdx; return FAL
 boolean UsbPdManager_IsApuReadyForWrite(uint8 devIdx) { (void)devIdx; return FALSE; }
 void    UsbPdManager_SetCrossbarForce(uint8 value) { (void)value; }
 void    UsbPdManager_OnS0Entry(void) { }
+void    UsbPdManager_ResetIntrStats(void) { }
 void    UsbPdManager_GetIntrStats(UsbPd_IntrStats_t *out)
 {
     if (out != NULL_PTR) { memset(out, 0, sizeof(*out)); }
