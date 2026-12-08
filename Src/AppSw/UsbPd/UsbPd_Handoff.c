@@ -228,11 +228,29 @@ static boolean prv_ReadUserRegs(uint8 devIdx, uint8 *buf6)
     return TRUE;
 }
 
+/* Name of a Cypd_Status_t, so a failed HPI write says WHY (no I2C ack, no
+ * response within the window, or an error response code from the PD). */
+static const char *prv_CypdStName(Cypd_Status_t st)
+{
+    switch (st)
+    {
+        case CYPD_OK:           return "ok";
+        case CYPD_ERR_I2C:      return "I2C error (NAK/timeout on the bus)";
+        case CYPD_ERR_TIMEOUT:  return "no PD response within window";
+        case CYPD_ERR_BOOT_MODE:return "boot-mode";
+        case CYPD_ERR_BAD_IMAGE:return "bad image";
+        case CYPD_ERR_RESPONSE: return "PD returned an error response";
+        case CYPD_ERR_INVALID:  return "invalid argument";
+        default:                return "unknown";
+    }
+}
+
 /* Result first, then Busy: the PD reads byte 7 when it sees Busy drop. */
 static void prv_ReportToPd(uint8 devIdx, uint8 result)
 {
     const char *name = prv_Name(devIdx);
     uint8 zero = 0u;
+    Cypd_Status_t wst;
 
     if (s_hof[devIdx].testBypass)
     {
@@ -246,22 +264,50 @@ static void prv_ReportToPd(uint8 devIdx, uint8 result)
                      "(Busy not owned)\r\n", name, UsbPd_Handoff_ResultName(result));
         return;
     }
-    if (Cypd_HpiWrite(devIdx, HPI_REG_APU_RESULT, &result, 1u) != CYPD_OK)
+    wst = Cypd_HpiWrite(devIdx, HPI_REG_APU_RESULT, &result, 1u);
+    if (wst != CYPD_OK)
     {
         s_hof[devIdx].resultWrFails++;
-        Debug_Printf("[HOF %s] result write 0x103F FAILED (total %u)\r\n",
-                     name, (unsigned)s_hof[devIdx].resultWrFails);
+        Debug_Printf("[HOF %s] result write 0x103F FAILED: %s, PD resp=0x%02X "
+                     "(0xFF=none) (total %u)\r\n",
+                     name, prv_CypdStName(wst),
+                     (unsigned)Cypd_GetLastWriteResponse(devIdx),
+                     (unsigned)s_hof[devIdx].resultWrFails);
         prv_NvFault(devIdx, 0x34u);
     }
-    if (Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u) != CYPD_OK)
+    wst = Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u);
+    if (wst != CYPD_OK)
     {
-        Debug_Printf("[HOF %s] busy-clear write FAILED\r\n", name);
+        Debug_Printf("[HOF %s] busy-clear write FAILED: %s, PD resp=0x%02X "
+                     "(0xFF=none)\r\n", name, prv_CypdStName(wst),
+                     (unsigned)Cypd_GetLastWriteResponse(devIdx));
         prv_NvFault(devIdx, 0x30u);
     }
     else
     {
         Debug_Printf("[HOF %s] result 0x103F=%u (%s), busy cleared (0x103D=0)\r\n",
                      name, (unsigned)result, UsbPd_Handoff_ResultName(result));
+    }
+
+    /* Readback: shows whether the PD actually holds what the EC wrote.
+     * Busy=1 here means either the PD re-armed it for a new request or the
+     * EC write to 0x103D did not stick; result != written means 0x103F is not
+     * EC-writable (or not the register the PD reads). */
+    {
+        uint8 rb[3] = { 0u, 0u, 0u };            /* 0x103D, 0x103E, 0x103F */
+        if (Cypd_HpiRead(devIdx, HPI_REG_APU_MUX_BUSY, rb, 3u) == CYPD_OK)
+        {
+            Debug_Printf("[HOF %s] readback: Busy(0x103D)=%u result(0x103F)=%u "
+                         "(wrote result=%u busy=0)%s%s\r\n",
+                         name, (unsigned)rb[0], (unsigned)rb[2],
+                         (unsigned)result,
+                         (rb[0] != 0u) ? "  <- Busy still 1" : "",
+                         (rb[2] != result) ? "  <- result not held" : "");
+        }
+        else
+        {
+            Debug_Printf("[HOF %s] readback of 0x103D..0x103F FAILED\r\n", name);
+        }
     }
 }
 

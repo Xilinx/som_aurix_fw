@@ -815,6 +815,14 @@ static void prv_CmdUsbPd(const char *args)
             Debug_Printf("  I2C1 (APML)        : xfers=%u timeouts/reinit=%u "
                          "longest wait=%u ms (limit %u ms)\r\n",
                          (unsigned)tx1, (unsigned)to1, (unsigned)lw1, (unsigned)xt1);
+            {
+                uint32 lc = 0u, lt = 0u, lw = 0u;
+                I2cMaster_GetLockStats(0u, &lc, &lt, &lw);
+                Debug_Printf("  I2C0 cross-core lock: contended=%u (CLI and PD "
+                             "polling wanted the bus at once) giveups=%u "
+                             "maxWait=%u ms\r\n",
+                             (unsigned)lc, (unsigned)lt, (unsigned)lw);
+            }
         }
         return;
     }
@@ -1239,6 +1247,13 @@ static void prv_CmdI2cStat(void)
                      (unsigned)b, (b == 0u) ? "CYPD/HPI" : "APML",
                      (unsigned)to, (unsigned)longest, (unsigned)xfers,
                      (unsigned)cfg);
+        {
+            uint32 lc = 0u, lt = 0u, lw = 0u;
+            I2cMaster_GetLockStats(b, &lc, &lt, &lw);
+            Debug_Printf("         cross-core lock: contended=%u (two cores "
+                         "wanted the bus at once) giveups=%u maxWait=%u ms\r\n",
+                         (unsigned)lc, (unsigned)lt, (unsigned)lw);
+        }
     }
     Debug_Print("  ('i2ctmo <bus> <ms>' to adjust, 'i2cstat clear' via reset)\r\n");
 }

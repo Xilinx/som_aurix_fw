@@ -32,6 +32,8 @@
 #define HPI_RESET_TYPE_DEVICE       0x01u
 
 static boolean s_devInitOk[CYPD_DEVICE_COUNT];
+/* Response code byte of the last Cypd_HpiWrite (0xFF = none was read). */
+static uint8   s_lastWrResp[CYPD_DEVICE_COUNT];
 
 /* ======================================================================== */
 /*  Private I2C helpers                                                     */
@@ -114,6 +116,8 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
         return CYPD_ERR_INVALID;
     }
 
+    s_lastWrResp[devIdx] = 0xFFu;
+
     /* 1. Issue the raw write. */
     if (I2cMaster_WriteReg16_Bus(prv_Bus(devIdx), prv_Addr(devIdx),
                                  reg16, pBuf, len) != I2C_OK)
@@ -147,6 +151,8 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
         return CYPD_ERR_I2C;
     }
 
+    s_lastWrResp[devIdx] = hdr[0];
+
     /* 4. Acknowledge the interrupt so the chip frees the response register. */
     (void)prv_ClearIntr(devIdx, intrBit);
 
@@ -160,6 +166,11 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
         return CYPD_OK;
     }
     return (hdr[0] == HPI_RESP_SUCCESS) ? CYPD_OK : CYPD_ERR_RESPONSE;
+}
+
+uint8 Cypd_GetLastWriteResponse(uint8 devIdx)
+{
+    return (devIdx < CYPD_DEVICE_COUNT) ? s_lastWrResp[devIdx] : 0xFFu;
 }
 
 /* ======================================================================== */

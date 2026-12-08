@@ -101,6 +101,14 @@ Cypd_Status_t Cypd_HpiRead(uint8 devIdx, uint16 reg16, uint8 *pBuf, uint16 len);
 Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
                             uint16 len);
 
+/**
+ * @brief Response code byte the PD returned for the most recent
+ *        Cypd_HpiWrite on this device (e.g. 0x02 SUCCESS, 0x05 INVALID_CMD,
+ *        0x0A NOT_SUPPORTED); 0xFF if no response was read (I2C error or
+ *        response timeout).
+ */
+uint8 Cypd_GetLastWriteResponse(uint8 devIdx);
+
 /* ======================================================================== */
 /*  Layer 3 : interrupt service                                             */
 /* ======================================================================== */

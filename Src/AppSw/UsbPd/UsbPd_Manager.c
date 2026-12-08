@@ -342,6 +342,57 @@ static Cypd_Status_t prv_ServiceDevice(uint8 devIdx, uint8 *pServiced)
 }
 
 /**
+ * Re-derive the manager's port state from the controller's live TYPE_C_STATUS
+ * after a (re)bring-up. Fixes a port that stays DETACHED in the manager while
+ * a device is physically attached (its CONNECT event was consumed before an EC
+ * reset, or lost while the controller was disabled), and the reverse case.
+ */
+static void prv_ResyncPortState(uint8 devIdx)
+{
+    Cypd_PortStatus_t status;
+    const char *name = CYPD_DEVICES[devIdx].name;
+
+    if (Cypd_ReadPortStatus(devIdx, &status) != CYPD_OK)
+    {
+        Debug_Printf("[USBPD %s] resync: port status read FAILED - state left "
+                     "as %s\r\n", name,
+                     (s_portState[devIdx] == USBPD_PORT_DETACHED) ? "DETACHED"
+                                                                  : "attached");
+        return;
+    }
+
+    if (status.attached)
+    {
+        if (s_portState[devIdx] == USBPD_PORT_DETACHED)
+        {
+            s_portState[devIdx] = USBPD_PORT_ATTACHED;
+            Debug_Printf("[USBPD %s] resync: device already attached "
+                         "(TYPE_C_STATUS) - state DETACHED -> ATTACHED "
+                         "(its CONNECT event predates this bring-up)\r\n", name);
+            {
+                uint32 nvData[4] = { devIdx, USBPD_PORT_ATTACHED, 1u, 0u };
+                NvLog_Write(NVLOG_EVT_USBPD_ATTACH, NVLOG_SRC_USBPD,
+                            NVLOG_SEV_INFO, nvData);
+            }
+        }
+    }
+    else if (s_portState[devIdx] != USBPD_PORT_DETACHED)
+    {
+        s_portState[devIdx] = USBPD_PORT_DETACHED;
+        Debug_Printf("[USBPD %s] resync: device no longer attached "
+                     "(TYPE_C_STATUS) - state -> DETACHED (its DISCONNECT "
+                     "event was missed)\r\n", name);
+        UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);
+        UsbPd_Handoff_OnDetach(devIdx);
+        {
+            uint32 nvData[4] = { devIdx, USBPD_PORT_DETACHED, 1u, 0u };
+            NvLog_Write(NVLOG_EVT_USBPD_DETACH, NVLOG_SRC_USBPD,
+                        NVLOG_SEV_INFO, nvData);
+        }
+    }
+}
+
+/**
  * Attempt to bring one controller up (DEVICE_MODE check, HPI software reset
  * only if it is in the bootloader; no GPIO reset), and on success mark it
  * present and prime its HPI/APU state. Clears the per-device fault counters so
@@ -354,7 +405,8 @@ static boolean prv_BringUpDevice(uint8 devIdx)
     if (st != CYPD_OK)
     {
         s_devPresent[devIdx] = FALSE;
-        Debug_Printf("[USBPD %s] INIT FAILED (err=%d) - polling disabled\r\n",
+        Debug_Printf("[USBPD %s] INIT FAILED (err=%d) - not polled now, "
+                     "will retry automatically\r\n",
                      CYPD_DEVICES[devIdx].name, (int)st);
         return FALSE;
     }
@@ -366,7 +418,8 @@ static boolean prv_BringUpDevice(uint8 devIdx)
     if (st != CYPD_OK)
     {
         s_devPresent[devIdx] = FALSE;
-        Debug_Printf("[USBPD %s] HPI INIT FAILED (err=%d) - polling disabled\r\n",
+        Debug_Printf("[USBPD %s] HPI INIT FAILED (err=%d) - not polled now, "
+                     "will retry automatically\r\n",
                      CYPD_DEVICES[devIdx].name, (int)st);
         return FALSE;
     }
@@ -378,6 +431,12 @@ static boolean prv_BringUpDevice(uint8 devIdx)
 
     /* Initial HPI state read */
     prv_RefreshHpiState(devIdx);
+
+    /* The port state is otherwise driven only by Type-C CONNECT/DISCONNECT
+     * events. Any event that fired while this controller was not being
+     * serviced (EC reset, failed bring-up, runtime disable) is gone, so
+     * re-derive the attach state from TYPE_C_STATUS now. */
+    prv_ResyncPortState(devIdx);
     return TRUE;
 }
 

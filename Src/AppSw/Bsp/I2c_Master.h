@@ -129,4 +129,15 @@ void I2cMaster_GetStats(uint8 busIdx, uint32 *timeouts, uint32 *longestWaitMs,
 /** @brief Clear the per-bus diagnostic counters (keeps the timeout setting). */
 void I2cMaster_ResetStats(uint8 busIdx);
 
+/**
+ * @brief Cross-core bus-lock statistics (any out pointer may be NULL).
+ *        Every master transaction on a bus is serialised by one cross-core
+ *        lock; these show whether two cores actually collided on it.
+ * @param pContended  acquires that had to wait because another core held it
+ * @param pTimeouts   acquires that gave up after the lock timeout (holder stuck)
+ * @param pMaxWaitMs  longest time spent waiting for the lock (ms)
+ */
+void I2cMaster_GetLockStats(uint8 busIdx, uint32 *pContended,
+                            uint32 *pTimeouts, uint32 *pMaxWaitMs);
+
 #endif /* I2C_MASTER_H */
