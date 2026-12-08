@@ -23,6 +23,7 @@
 #include "UsbPd_Hpi.h"
 #include "UsbPd_Manager.h"
 #include "UsbPd_Hpd.h"
+#include "UsbPd_Handoff.h"
 #include "UsbPd_Cfg.h"
 #include "Platform_Cfg.h"
 
@@ -1118,103 +1119,81 @@ uint32 SelfTest_UsbPd(void)
     return err;
 }
 
+#define HPD_CHECK(cond, msg) \
+    do { if (!(cond)) { err++; Debug_Print("    FAIL: " msg "\r\n"); } \
+         else { Debug_Print("    OK  : " msg "\r\n"); } } while (0)
+
+/* Drives the real HPD pins: a live DP link on either port will blink.
+ * The PD's desired level is cleared; the gates are re-synced at the end. */
 uint32 SelfTest_UsbPdHpd(void)
 {
     uint32 err = 0u;
+    UsbPd_HpdStatus_t st;
 
-    Debug_Print("[TEST:HPD] HPD state machine tests...\r\n");
+    Debug_Print("[TEST:HPD] gated virtual-HPD tests...\r\n");
 
     UsbPd_Hpd_Init();
 
-    /* Scenario 1: HIGH → verify level */
+    /* Gates closed: a PD request is stored but the pin stays low. */
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_HIGH);
-    if (!UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 not HIGH after HPD_EVENT_HIGH\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 1: HIGH assert OK\r\n");
-    }
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "0xE1 with gates closed keeps HPD low");
 
-    /* Scenario 2: IRQ pulse — level should drop, then recover after Run */
+    UsbPd_Hpd_SetSocOn(TRUE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "SoC on but crossbar not in DP keeps HPD low");
+
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK(UsbPd_Hpd_GetLevel(0u) && (st.deferredRaises == 1u),
+              "deferred raise once the crossbar is confirmed in DP");
+
+    /* Each IRQ is its own pulse; the first goes out at once. */
+    Stm_DelayMs(3u);
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        /* Level is still high — IRQ didn't pull it low.
-         * The GPIO was pulled low but GetLevel reads the state flag.
-         * Check if irqPending is set instead. */
-        Debug_Print("    Scenario 2: IRQ pulse started\r\n");
-    }
-
-    /* Simulate 3ms passing, then Run should complete the pulse */
+    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK((st.irqSent == 1u) && (st.irqQueued == 1u), "two IRQs: one sent, one queued");
     Stm_DelayMs(3u);
     UsbPd_Hpd_Run();
-    if (!UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: HPD not restored after IRQ pulse\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 2: IRQ pulse + recovery OK\r\n");
-    }
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK((st.irqSent == 2u) && (st.irqQueued == 0u) && UsbPd_Hpd_GetLevel(0u),
+              "second IRQ sent on the next pass, HPD high again");
 
-    /* Scenario 3: LOW → verify deassert */
-    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_LOW);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 still HIGH after HPD_EVENT_LOW\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 3: LOW deassert OK\r\n");
-    }
+    /* Any new APU write closes the crossbar gate at once. */
+    UsbPd_Hpd_SetCrossbarDp(0u, FALSE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "crossbar leaves DP: HPD low at once");
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    HPD_CHECK(UsbPd_Hpd_GetLevel(0u), "back in DP with PD still high: HPD high");
 
-    /* Scenario 4: IRQ while LOW — should be ignored per DP spec */
+    /* IRQ while low is absorbed, not raised. */
+    UsbPd_Hpd_SetSocOn(FALSE);
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: IRQ while LOW raised the level\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 4: IRQ while LOW ignored OK\r\n");
-    }
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u) && (st.irqAbsorbed == 1u),
+              "SoC off: HPD low, IRQ absorbed");
+    UsbPd_Hpd_SetSocOn(TRUE);
 
-    /* Scenario 5: Port independence — port 1 unaffected by port 0 */
+    /* 0xE2 lowers immediately; a later gate change does not raise. */
+    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_LOW);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "0xE2 lowers HPD");
+    UsbPd_Hpd_SetCrossbarDp(0u, FALSE);
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "gate change with PD low does not raise");
+
+    /* Port independence. */
+    UsbPd_Hpd_SetCrossbarDp(1u, TRUE);
     UsbPd_Hpd_ProcessEvent(1u, HPD_EVENT_HIGH);
-    if (!UsbPd_Hpd_GetLevel(1u))
-    {
-        err++;
-        Debug_Print("    FAIL: port1 not HIGH\r\n");
-    }
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 raised by port1 event\r\n");
-    }
-    if (err == 0u)
-        Debug_Print("    Scenario 5: Port independence OK\r\n");
+    HPD_CHECK(UsbPd_Hpd_GetLevel(1u) && !UsbPd_Hpd_GetLevel(0u), "port 1 independent of port 0");
 
-    /* Scenario 6: DeassertAll */
     UsbPd_Hpd_DeassertAll();
-    if (UsbPd_Hpd_GetLevel(0u) || UsbPd_Hpd_GetLevel(1u))
-    {
-        err++;
-        Debug_Print("    FAIL: DeassertAll didn't clear both\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 6: DeassertAll OK\r\n");
-    }
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u) && !UsbPd_Hpd_GetLevel(1u), "DeassertAll lowers both");
+
+    UsbPd_Hpd_Init();
+    UsbPdManager_ResyncHpd();
 
     Debug_Printf("[TEST:HPD] %s (%u errors)\r\n", prv_Result(err), (unsigned)err);
     return err;
 }
+#undef HPD_CHECK
 
 /* ================================================================== */
 /*  TEST: Config topology switching                                   */
@@ -1693,6 +1672,7 @@ uint32 SelfTest_RunAll(void)
     RUN_TEST("TOPO",      SelfTest_UsbPdTopology);
     RUN_TEST("USBPD_EDGE", SelfTest_UsbPdEdgeCases);
     RUN_TEST("USBPD_LIVE",  SelfTest_UsbPdLive);
+    RUN_TEST("HANDOFF",     SelfTest_UsbPdHandoff);
  
 #undef RUN_TEST
  
@@ -1742,6 +1722,72 @@ uint32 SelfTest_UsbPdCfg(void)
 }
 
 
+/*
+ * Phase 3: exercise the 0xE0 PD-to-EC hand-off state machine against the APU
+ * stub, with zero stub delay so the request completes within this call.
+ *
+ * This is a bench self-test: it injects synthetic requests (testBypass path,
+ * no I2C) and steps UsbPd_Handoff_Run() by hand, so it must not be run while
+ * live PD traffic is driving the same per-port records.
+ *
+ *   1. Stub = COMPLETE, delay 0: inject -> Run -> expect IDLE, completions+1.
+ *   2. Stub = TIMEOUT,  delay 0: inject -> Run -> expect IDLE, timeouts+1.
+ */
+uint32 SelfTest_UsbPdHandoff(void)
+{
+    uint32 err = 0u;
+    uint8  i;
+    UsbPd_HofStatus_t before;
+    UsbPd_HofStatus_t after;
+    uint8  pl[USBPD_HOF_PAYLOAD_LEN] = { 0u, 0x01u, 0x00u, 0x00u, 0x00u };
+
+    Debug_Print("[TEST:HOF] 0xE0 hand-off state machine (APU stubbed)...\r\n");
+
+    /* --- Completion path --- */
+    UsbPd_Handoff_GetStatus(0u, &before);
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_COMPLETE, 0u);
+    UsbPd_Handoff_InjectRequest(0u, pl);
+    for (i = 0u; i < 4u; i++) { UsbPd_Handoff_Run(); }
+    UsbPd_Handoff_GetStatus(0u, &after);
+    if (after.state != USBPD_HOF_IDLE)
+    {
+        err++;
+        Debug_Printf("    FAIL complete: state=%u (want IDLE)\r\n",
+                     (unsigned)after.state);
+    }
+    if (after.completions != (before.completions + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: completion not counted\r\n");
+    }
+
+    /* --- Timeout path --- */
+    UsbPd_Handoff_GetStatus(0u, &before);
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_TIMEOUT, 0u);
+    UsbPd_Handoff_InjectRequest(0u, pl);
+    for (i = 0u; i < 4u; i++) { UsbPd_Handoff_Run(); }
+    UsbPd_Handoff_GetStatus(0u, &after);
+    if (after.state != USBPD_HOF_IDLE)
+    {
+        err++;
+        Debug_Printf("    FAIL timeout: state=%u (want IDLE)\r\n",
+                     (unsigned)after.state);
+    }
+    if (after.timeouts != (before.timeouts + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: timeout not counted\r\n");
+    }
+
+    /* Restore the default stub (complete, 20 ms) so later tests/live use
+     * the normal behaviour. */
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_COMPLETE, 20u);
+
+    Debug_Printf("[TEST:HOF] %s\r\n", prv_Result(err));
+    return err;
+}
+
+
 
 
 /* ================================================================== */
@@ -1776,6 +1822,8 @@ void SelfTest_CliDispatch(const char *args)
         SelfTest_UsbPdCfg();
     else if (prv_StrEq(args, "usbpd_live"))
         SelfTest_UsbPdLive();
+    else if (prv_StrEq(args, "handoff"))
+        SelfTest_UsbPdHandoff();
     else
-        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fwup|fusa-alert|fusa-alive]\r\n");
+        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|handoff|fwup|fusa-alert|fusa-alive]\r\n");
 }

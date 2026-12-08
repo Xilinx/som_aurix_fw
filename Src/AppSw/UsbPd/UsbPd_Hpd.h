@@ -1,19 +1,25 @@
 /**
  * @file    UsbPd_Hpd.h
- * @brief   Virtual HPD for DisplayPort Alt Mode
+ * @brief   Virtual HPD for DisplayPort Alt Mode (Phase 6: gated HPD)
  *
- * Implements PMC-USBC-003/004: Reads HPD events from PD controller
- * HPI interrupt registers, translates to GPIO-driven DP_HPD
- * assertions (level or IRQ pulse) toward the APU.
+ * The DP sink reports HPD to the PD controller over CC (Attention VDM). The
+ * PD passes it to the EC as the AMD events 0xE1 (Low -> High), 0xE2
+ * (High -> Low) and 0xE3 (High + IRQ). The EC drives the APU's HPD input:
+ * DP2_HPD (P13.0) for port 0 and DP3_HPD (P13.3) for port 1.
  *
- * HPD flow:
- *   1. PD controller asserts USBC_PD_ALERT# (P10.7, wired-OR)
- *   2. UsbPd_Manager polls ALERT and calls UsbPd_Hpd_ProcessEvent()
- *   3. HPD handler reads the HPI HPD status register
- *   4. Drives DP2_HPD (P13.0) or DP3_HPD (P13.3) accordingly:
- *      - HPD HIGH: level assert
- *      - HPD LOW: level deassert
- *      - HPD IRQ: 1 ms low pulse (VESA IRQ_HPD is 0.5-1 ms; >2 ms is unplug)
+ * The PD's events set the DESIRED level. The pin follows it only when all
+ * gates are open:
+ *   - crossbar gate : the last APU command on this port completed in a DP
+ *                     mode (DP 4-lane or USB3 + DP 2-lane) and no newer
+ *                     command has been written since (Guide 57239 5.1.3.6.1);
+ *   - SoC gate      : the system is in S0 and the APU is out of reset (P15.5).
+ * Raising is deferred until the gates open; the desired level is kept.
+ * Lowering is never deferred: 0xE2, detach, PD reset, any new APU write, an
+ * APU reset or S0 exit drive the pin low at once.
+ *
+ * Each 0xE3 is one IRQ_HPD (1 ms low pulse), delivered one at a time while
+ * the pin is high (no coalescing). An IRQ that arrives while the pin is low
+ * is absorbed: the next rising edge makes the APU re-read the sink anyway.
  */
 
 #ifndef USBPD_HPD_H
@@ -28,60 +34,66 @@
 typedef enum
 {
     HPD_EVENT_NONE      = 0u,
-    HPD_EVENT_HIGH      = 1u,   /* DP connected — assert HPD level */
-    HPD_EVENT_LOW       = 2u,   /* DP disconnected — deassert HPD */
-    HPD_EVENT_IRQ       = 3u,   /* DP IRQ — 1 ms low pulse */
+    HPD_EVENT_HIGH      = 1u,   /* 0xE1: sink HPD went high                  */
+    HPD_EVENT_LOW       = 2u,   /* 0xE2 / detach / PD reset: HPD low         */
+    HPD_EVENT_IRQ       = 3u,   /* 0xE3: HPD high + one IRQ_HPD pulse        */
 } UsbPd_HpdEvent_t;
 
 /* ================================================================== */
-/*  Per-port HPD state                                                */
+/*  Per-port status (diagnostics)                                     */
 /* ================================================================== */
 
 typedef struct
 {
-    boolean           hpdLevel;        /**< Current HPD output level */
-    boolean           irqPending;      /**< IRQ pulse in progress */
-    uint32            irqStartMs;      /**< Timestamp of IRQ pulse start */
-    uint32            lastEventMs;     /**< Timestamp of last HPD event */
-    UsbPd_HpdEvent_t  lastEvent;       /**< Most recent event type */
-} UsbPd_HpdState_t;
+    boolean           pdLevel;          /**< desired level from the PD events    */
+    boolean           pinLevel;         /**< level driven on the HPD pin now     */
+    boolean           crossbarDp;       /**< crossbar gate open                  */
+    boolean           socOn;            /**< SoC gate open (S0, P15.5 high)      */
+    uint8             irqQueued;        /**< IRQ pulses waiting to be sent       */
+    UsbPd_HpdEvent_t  lastEvent;        /**< most recent PD event                */
+    uint32            lastEventMs;      /**< time of the most recent PD event    */
+    uint32            raises;           /**< pin low -> high transitions         */
+    uint32            lowers;           /**< pin high -> low transitions         */
+    uint32            irqSent;          /**< IRQ pulses delivered                */
+    uint32            irqAbsorbed;      /**< IRQs received while the pin was low */
+    uint32            irqDropped;       /**< IRQs lost to a full queue           */
+    uint32            deferredRaises;   /**< raises that had to wait for a gate  */
+    uint32            lastRaiseDelayMs; /**< desired-high to pin-high, last time */
+} UsbPd_HpdStatus_t;
 
 /* ================================================================== */
 /*  Public API                                                        */
 /* ================================================================== */
 
-/**
- * @brief  Initialise HPD outputs for both ports.
- *
- * Sets DP2_HPD and DP3_HPD LOW (deasserted).
- */
+/** @brief Drive both HPD pins low, clear the desired levels, close the gates. */
 void UsbPd_Hpd_Init(void);
 
-/**
- * @brief  Process an HPD event for a specific port.
- *
- * Called by UsbPd_Manager when the PD controller reports an
- * HPD-related event via the ALERT# interrupt.
- *
- * @param  portIdx   0 (maps to DP2_HPD) or 1 (maps to DP3_HPD)
- * @param  event     HPD event type
- */
+/** @brief Apply one HPD event from the PD (or LOW from detach / PD reset). */
 void UsbPd_Hpd_ProcessEvent(uint8 portIdx, UsbPd_HpdEvent_t event);
 
 /**
- * @brief  Periodic service. IRQ pulses complete in ProcessEvent;
- *         this raises HPD if a pulse was left pending.
+ * @brief Crossbar gate. TRUE once the APU confirmed a DP mode for this port
+ *        (Command Complete); FALSE before any new APU write and whenever the
+ *        APU mode becomes unknown.
  */
+void UsbPd_Hpd_SetCrossbarDp(uint8 portIdx, boolean dpConfirmed);
+
+/** @brief SoC gate for both ports: TRUE in S0 with the APU out of reset. */
+void UsbPd_Hpd_SetSocOn(boolean on);
+
+/** @brief Periodic service: delivers queued IRQ pulses (one per call). */
 void UsbPd_Hpd_Run(void);
 
-/**
- * @brief  Force deassert all HPD outputs (e.g. on detach or shutdown).
- */
+/** @brief TRUE while an IRQ pulse is waiting (keep the fast CPU3 cadence). */
+boolean UsbPd_Hpd_IsBusy(void);
+
+/** @brief Force both pins low and clear the desired levels (shutdown). */
 void UsbPd_Hpd_DeassertAll(void);
 
-/**
- * @brief  Get the current HPD level for a port.
- */
+/** @brief Level currently driven on the HPD pin. */
 boolean UsbPd_Hpd_GetLevel(uint8 portIdx);
+
+/** @brief Diagnostics snapshot (NULL-safe). */
+void UsbPd_Hpd_GetStatus(uint8 portIdx, UsbPd_HpdStatus_t *out);
 
 #endif /* USBPD_HPD_H */

@@ -25,7 +25,68 @@
 #include "IfxI2c_I2c.h"
 #include "IfxI2c.h"
 #include "IfxI2c_PinMap.h"
+#include "IfxCpu.h"
 #include "Uart_Debug.h"
+
+/* ------------------------------------------------------------------ */
+/*  Cross-core bus lock                                                */
+/*                                                                     */
+/*  I2C0 is driven from more than one core (CPU3 = USB-PD manager and  */
+/*  hand-off, CPU2 = CLI / self-tests, CPU1 = power manager).  Each    */
+/*  master transfer stops the module, reprograms ADDRCFG/FIFOCFG and   */
+/*  clears the flag/FIFO state, and the file-scope device handles are  */
+/*  shared, so two cores in here at once corrupt each other's transfer */
+/*  (timeout -> AbortBus -> ReinitBus -> both transfers lost).  One    */
+/*  lock per bus makes every transaction (bus-idle wait, master xfer,  */
+/*  slave suspend/resume, abort/reinit) atomic across cores.           */
+/*                                                                     */
+/*  Placed in .ipc_shared (non-cached LMU, visible to all cores).      */
+/*  That section survives a system reset, so I2cMaster_Init() clears   */
+/*  the locks before CPU1/2/3 are released - a reset in the middle of  */
+/*  a transfer must not leave the bus locked.                          */
+/* ------------------------------------------------------------------ */
+#define I2C_BUS_LOCK_TIMEOUT_MS   250u    /* >> worst-case transfer hold   */
+
+static volatile IfxCpu_mutexLock s_busLock[2] __attribute__((section(".ipc_shared")));
+static volatile uint32 s_lockContended[2];     /* acquires that had to wait */
+static volatile uint32 s_lockTimeouts[2];      /* acquires that gave up     */
+static volatile uint32 s_lockMaxWaitMs[2];     /* longest wait for the lock */
+
+static boolean prv_BusLockAcquire(uint8 busIdx)
+{
+    uint8  i     = busIdx & 1u;
+    uint32 start = 0u;
+    boolean waited = FALSE;
+
+    while (IfxCpu_acquireMutex((IfxCpu_mutexLock *)&s_busLock[i]) == FALSE)
+    {
+        if (!waited)
+        {
+            waited = TRUE;
+            start  = Stm_GetTimeMs();
+            s_lockContended[i]++;
+        }
+        if ((Stm_GetTimeMs() - start) >= I2C_BUS_LOCK_TIMEOUT_MS)
+        {
+            s_lockTimeouts[i]++;
+            return FALSE;                 /* holder is stuck - do not hang */
+        }
+    }
+    if (waited)
+    {
+        uint32 w = Stm_GetTimeMs() - start;
+        if (w > s_lockMaxWaitMs[i])
+        {
+            s_lockMaxWaitMs[i] = w;
+        }
+    }
+    return TRUE;
+}
+
+static void prv_BusLockRelease(uint8 busIdx)
+{
+    IfxCpu_releaseMutex((IfxCpu_mutexLock *)&s_busLock[busIdx & 1u]);
+}
 
 static IfxI2c_I2c s_i2cHandle;
 static IfxI2c_I2c s_i2c1Handle;   /* I2C1 — APML (P11.14/P11.13) */
@@ -33,6 +94,42 @@ static IfxI2c_I2c_Device s_deviceHandle;
 static IfxI2c_I2c_Device s_apmlDevHandle; /* I2C1 — APML (P11.14/P11.13) */
 
 static uint32 s_lastTimeoutLogMs = 0u;
+
+/* Per-bus configurable transfer timeout + diagnostic counters (C4). Index
+ * 0 = I2C0 (CYPD/HPI), 1 = I2C1 (APML). These replace the single throttled
+ * log line as the way to see bus health from the CLI. */
+typedef struct
+{
+    uint32 xferTimeoutMs;   /* per-transfer wait bound (defaults set in Init) */
+    uint32 timeouts;        /* bounded-wait timeouts                          */
+    uint32 longestWaitMs;   /* longest single RIS/TX_END wait observed        */
+    uint32 transfers;       /* master transactions started                    */
+} I2c_BusStats_t;
+
+static I2c_BusStats_t s_stats[2] =
+{
+    { I2C_XFER_TIMEOUT_MS, 0u, 0u, 0u },
+    { I2C_XFER_TIMEOUT_MS, 0u, 0u, 0u }
+};
+
+static uint8 prv_BusIdxFromMod(const Ifx_I2C *i2c)
+{
+    return (i2c == &MODULE_I2C0) ? 0u : 1u;
+}
+
+static uint32 prv_XferTimeoutMs(uint8 busIdx)
+{
+    uint32 to = s_stats[busIdx & 1u].xferTimeoutMs;
+    return (to == 0u) ? I2C_XFER_TIMEOUT_MS : to;
+}
+
+static void prv_NoteWait(uint8 busIdx, uint32 waitedMs)
+{
+    if (waitedMs > s_stats[busIdx & 1u].longestWaitMs)
+    {
+        s_stats[busIdx & 1u].longestWaitMs = waitedMs;
+    }
+}
 
 static boolean prv_BusIsBusy(uint8 busIdx)
 {
@@ -68,12 +165,14 @@ static void prv_LogTimeout(uint8 busIdx)
 {
     if (Stm_IsElapsedMs(&s_lastTimeoutLogMs, 1000u))
     {
-        Debug_Printf("[I2C] bus%u transfer timeout — kernel reinit\r\n",
-                     (unsigned)busIdx);
+        Debug_Printf("[I2C] bus%u transfer timeout — kernel reinit "
+                     "(core %u, lock waits=%u)\r\n",
+                     (unsigned)busIdx, (unsigned)IfxCpu_getCoreIndex(),
+                     (unsigned)s_lockContended[busIdx & 1u]);
     }
 }
 
-void I2cMaster_ReinitBus(uint8 busIdx)
+static void prv_ReinitBusNoLock(uint8 busIdx)
 {
     IfxI2c_I2c_Config cfg;
 
@@ -105,7 +204,16 @@ void I2cMaster_ReinitBus(uint8 busIdx)
     }
 }
 
-void I2cMaster_AbortBus(uint8 busIdx)
+void I2cMaster_ReinitBus(uint8 busIdx)
+{
+    /* Recovery must work even if the holder is stuck: on lock timeout we
+     * proceed anyway (the lock holder has already exceeded its worst case). */
+    boolean locked = prv_BusLockAcquire(busIdx);
+    prv_ReinitBusNoLock(busIdx);
+    if (locked) { prv_BusLockRelease(busIdx); }
+}
+
+static void prv_AbortBusNoLock(uint8 busIdx)
 {
     Ifx_I2C *mod;
 
@@ -121,7 +229,39 @@ void I2cMaster_AbortBus(uint8 busIdx)
     IfxI2c_clearAllErrorInterruptSources(mod);
     IfxI2c_clearAllDtrInterruptSources(mod);
     IfxI2c_resetFifo(mod);
-    I2cMaster_ReinitBus(busIdx);
+    prv_ReinitBusNoLock(busIdx);
+}
+
+void I2cMaster_AbortBus(uint8 busIdx)
+{
+    boolean locked = prv_BusLockAcquire(busIdx);   /* proceed anyway if stuck */
+    prv_AbortBusNoLock(busIdx);
+    if (locked) { prv_BusLockRelease(busIdx); }
+}
+
+/* End every combined write+read (repeated start) transaction with a STOP.
+ * Set to 0 to return to the old behaviour (no final STOP) for A/B testing. */
+#ifndef I2C_STOP_AFTER_COMBINED_READ
+#define I2C_STOP_AFTER_COMBINED_READ 1
+#endif
+
+static volatile uint32 s_stopSent[2];
+static volatile uint32 s_stopFail[2];
+
+void I2cMaster_GetStopStats(uint8 busIdx, uint32 *pSent, uint32 *pFailed)
+{
+    uint8 i = busIdx & 1u;
+    if (pSent   != NULL_PTR) { *pSent   = s_stopSent[i]; }
+    if (pFailed != NULL_PTR) { *pFailed = s_stopFail[i]; }
+}
+
+void I2cMaster_GetLockStats(uint8 busIdx, uint32 *pContended,
+                            uint32 *pTimeouts, uint32 *pMaxWaitMs)
+{
+    uint8 i = busIdx & 1u;
+    if (pContended != NULL_PTR) { *pContended = s_lockContended[i]; }
+    if (pTimeouts  != NULL_PTR) { *pTimeouts  = s_lockTimeouts[i];  }
+    if (pMaxWaitMs != NULL_PTR) { *pMaxWaitMs = s_lockMaxWaitMs[i]; }
 }
 
 void I2cMaster_OnLeaveS0(void)
@@ -145,7 +285,7 @@ static boolean prv_WaitBusIdle(uint8 busIdx, uint32 timeoutMs)
             /* Bus never went idle — likely a latched phantom START from a
              * pin-mux/rail transition (seen at init on bus 1).  One kernel
              * reset, one more bounded wait, then report honestly. */
-            I2cMaster_ReinitBus(busIdx);
+            prv_ReinitBusNoLock(busIdx);    /* caller already holds the lock */
             start = Stm_GetTimeMs();
             while (prv_BusIsBusy(busIdx))
             {
@@ -164,6 +304,41 @@ uint32 I2cMaster_GetRawBusStatus(uint8 busIdx)
     return (uint32)IfxI2c_getBusStatus(mod);
 }
 
+void I2cMaster_SetXferTimeoutMs(uint8 busIdx, uint32 ms)
+{
+    if (busIdx > 1u)
+    {
+        return;
+    }
+    if (ms < 1u)      { ms = 1u; }
+    if (ms > 1000u)   { ms = 1000u; }
+    s_stats[busIdx].xferTimeoutMs = ms;
+}
+
+void I2cMaster_GetStats(uint8 busIdx, uint32 *timeouts, uint32 *longestWaitMs,
+                        uint32 *transfers, uint32 *xferTimeoutMs)
+{
+    if (busIdx > 1u)
+    {
+        return;
+    }
+    if (timeouts      != NULL_PTR) { *timeouts      = s_stats[busIdx].timeouts; }
+    if (longestWaitMs != NULL_PTR) { *longestWaitMs = s_stats[busIdx].longestWaitMs; }
+    if (transfers     != NULL_PTR) { *transfers     = s_stats[busIdx].transfers; }
+    if (xferTimeoutMs != NULL_PTR) { *xferTimeoutMs = prv_XferTimeoutMs(busIdx); }
+}
+
+void I2cMaster_ResetStats(uint8 busIdx)
+{
+    if (busIdx > 1u)
+    {
+        return;
+    }
+    s_stats[busIdx].timeouts      = 0u;
+    s_stats[busIdx].longestWaitMs = 0u;
+    s_stats[busIdx].transfers     = 0u;
+}
+
 /* Initialise device handle for a given 7-bit address. */
 static void prv_SetDevice(uint8 addr7bit, boolean repeatedStart)
 {
@@ -176,28 +351,38 @@ static void prv_SetDevice(uint8 addr7bit, boolean repeatedStart)
 
 static boolean prv_WaitRis(Ifx_I2C *i2c)
 {
+    uint8  bus   = prv_BusIdxFromMod(i2c);
     uint32 start = Stm_GetTimeMs();
+    uint32 to    = prv_XferTimeoutMs(bus);
     while (i2c->RIS.U == 0u)
     {
-        if ((Stm_GetTimeMs() - start) >= I2C_XFER_TIMEOUT_MS)
+        uint32 waited = Stm_GetTimeMs() - start;
+        if (waited >= to)
         {
+            prv_NoteWait(bus, waited);
             return FALSE;
         }
     }
+    prv_NoteWait(bus, Stm_GetTimeMs() - start);
     return TRUE;
 }
 
 static boolean prv_WaitTxEnd(Ifx_I2C *i2c)
 {
+    uint8  bus   = prv_BusIdxFromMod(i2c);
     uint32 start = Stm_GetTimeMs();
+    uint32 to    = prv_XferTimeoutMs(bus);
     while (IfxI2c_getProtocolInterruptSourceStatus(
                i2c, IfxI2c_ProtocolInterruptSource_transmissionEnd) == FALSE)
     {
-        if ((Stm_GetTimeMs() - start) >= I2C_XFER_TIMEOUT_MS)
+        uint32 waited = Stm_GetTimeMs() - start;
+        if (waited >= to)
         {
+            prv_NoteWait(bus, waited);
             return FALSE;
         }
     }
+    prv_NoteWait(bus, Stm_GetTimeMs() - start);
     return TRUE;
 }
 
@@ -228,6 +413,7 @@ static void prv_PrepareMasterXfer(IfxI2c_I2c_Device *dev)
 static void prv_LockBusForMaster(uint8 busIdx, IfxI2c_I2c_Device *dev)
 {
     /* CYPD master and the 0x54 slave share MODULE_I2C0. */
+    s_stats[busIdx & 1u].transfers++;
     if (busIdx == 0u)
     {
         I2cSlave_Suspend();
@@ -245,9 +431,50 @@ static void prv_UnlockBus(uint8 busIdx)
 
 static I2c_Status_t prv_Timeout(uint8 busIdx)
 {
+    s_stats[busIdx & 1u].timeouts++;
     prv_LogTimeout(busIdx);
-    I2cMaster_AbortBus(busIdx);
+    prv_AbortBusNoLock(busIdx);             /* caller already holds the lock */
     return I2C_ERR_TIMEOUT;
+}
+
+/*
+ * End a combined (write, repeated-start, read) transaction with a real STOP.
+ *
+ * AMD USB PD Target PG (57239) Fig.4 and the CYPD HPI read sequence are
+ *   S, W, cmd, Sr, R, data..., NA, P
+ * The iLLD default (and prv_PrepareMasterXfer) uses ADDRCFG.SOPE=0 for such
+ * transactions, so after the read packet the module parks in MASTER RESTART
+ * with SCL held low and never emits the P.  The next prv_PrepareMasterXfer
+ * then just stops the module (RUN=0), which releases the lines without a STOP
+ * condition.  iLLD's own way to finish is IfxI2c_releaseBus() (SETEND=1, wait
+ * for TX_END) - same thing here, but with a bounded wait.
+ *
+ * Returns I2C_OK, or the timeout status (bus aborted/reinitialised).
+ */
+static I2c_Status_t prv_EndWithStop(IfxI2c_I2c_Device *dev)
+{
+#if (I2C_STOP_AFTER_COMBINED_READ != 0)
+    Ifx_I2C *i2c = dev->i2c->i2c;
+    uint8 busIdx = prv_BusIdxFromDev(dev);
+
+    if (IfxI2c_getBusStatus(i2c) == IfxI2c_BusStatus_idle)
+    {
+        return I2C_OK;                      /* already released */
+    }
+
+    i2c->ENDDCTRL.B.SETEND = 1u;            /* master restart -> STOP -> listening */
+    if (prv_WaitTxEnd(i2c) == FALSE)
+    {
+        s_stopFail[busIdx & 1u]++;
+        return prv_Timeout(busIdx);
+    }
+    IfxI2c_clearProtocolInterruptSource(
+        i2c, IfxI2c_ProtocolInterruptSource_transmissionEnd);
+    s_stopSent[busIdx & 1u]++;
+#else
+    (void)dev;
+#endif
+    return I2C_OK;
 }
 
 /*
@@ -519,6 +746,15 @@ static I2c_Status_t prv_Read2Bounded(IfxI2c_I2c_Device *dev,
 void I2cMaster_Init(void)
 {
     IfxI2c_I2c_Config cfg;
+
+    /* CPU0, before CPU1/2/3 are released: the lock lives in .ipc_shared,
+     * which survives a system reset, so a reset taken mid-transfer would
+     * otherwise leave the bus permanently locked. */
+    s_busLock[0] = 0u;  s_busLock[1] = 0u;
+    s_lockContended[0] = 0u;  s_lockContended[1] = 0u;
+    s_lockTimeouts[0]  = 0u;  s_lockTimeouts[1]  = 0u;
+    s_lockMaxWaitMs[0] = 0u;  s_lockMaxWaitMs[1] = 0u;
+
     /* Local const — automatic storage, no E306 restriction on initialiser. */
     const IfxI2c_Pins pins = {
         &IfxI2c0_SCL_P13_1_INOUT,   /* P13.1 SCL */
@@ -547,11 +783,11 @@ void I2cMaster_Init(void)
     IfxI2c_I2c_initModule(&s_i2c1Handle, &cfg);
     Debug_Printf("[I2C] init: bus0 P13.1/2 busy=%u, bus1 P11.14/13 busy=%u\r\n",
                 (unsigned)prv_BusIsBusy(0u), (unsigned)prv_BusIsBusy(1u));
-    if (prv_BusIsBusy(0u)) I2cMaster_ReinitBus(0u);
-    if (prv_BusIsBusy(1u)) I2cMaster_ReinitBus(1u);
+    if (prv_BusIsBusy(0u)) prv_ReinitBusNoLock(0u);
+    if (prv_BusIsBusy(1u)) prv_ReinitBusNoLock(1u);
 }
 
-I2c_Status_t I2cMaster_Write(uint8 addr7bit, const uint8 *pData, uint16 len)
+static I2c_Status_t prv_WriteImpl(uint8 addr7bit, const uint8 *pData, uint16 len)
 {
     I2c_Status_t st;
 
@@ -564,7 +800,16 @@ I2c_Status_t I2cMaster_Write(uint8 addr7bit, const uint8 *pData, uint16 len)
     return st;
 }
 
-I2c_Status_t I2cMaster_ReadReg16_Bus(uint8 busIdx, uint8 addr7bit,
+I2c_Status_t I2cMaster_Write(uint8 addr7bit, const uint8 *pData, uint16 len)
+{
+    I2c_Status_t st;
+    if (!prv_BusLockAcquire(0u)) { return I2C_ERR_BUS_BUSY; }
+    st = prv_WriteImpl(addr7bit, pData, len);
+    prv_BusLockRelease(0u);
+    return st;
+}
+
+static I2c_Status_t prv_ReadReg16Impl(uint8 busIdx, uint8 addr7bit,
                                       uint16 regAddr, uint8 *pBuf,
                                       uint16 len)
 {
@@ -602,11 +847,26 @@ I2c_Status_t I2cMaster_ReadReg16_Bus(uint8 busIdx, uint8 addr7bit,
     }
 
     st = prv_Read2Bounded(&localDev, (volatile uint8 *)pBuf, (Ifx_SizeT)len);
+    if (st == I2C_OK)
+    {
+        st = prv_EndWithStop(&localDev);
+    }
     prv_UnlockBus(busIdx);
     return st;
 }
 
-I2c_Status_t I2cMaster_WriteReg16_Bus(uint8 busIdx, uint8 addr7bit,
+I2c_Status_t I2cMaster_ReadReg16_Bus(uint8 busIdx, uint8 addr7bit,
+                                      uint16 regAddr, uint8 *pBuf,
+                                      uint16 len)
+{
+    I2c_Status_t st;
+    if (!prv_BusLockAcquire(busIdx)) { return I2C_ERR_BUS_BUSY; }
+    st = prv_ReadReg16Impl(busIdx, addr7bit, regAddr, pBuf, len);
+    prv_BusLockRelease(busIdx);
+    return st;
+}
+
+static I2c_Status_t prv_WriteReg16Impl(uint8 busIdx, uint8 addr7bit,
                                        uint16 regAddr, const uint8 *pData,
                                        uint16 len)
 {
@@ -646,7 +906,18 @@ I2c_Status_t I2cMaster_WriteReg16_Bus(uint8 busIdx, uint8 addr7bit,
     return st;
 }
 
-I2c_Status_t I2cMaster_ApmlReadByte(uint8 addr7bit, uint8 regAddr, uint8 *pData)
+I2c_Status_t I2cMaster_WriteReg16_Bus(uint8 busIdx, uint8 addr7bit,
+                                       uint16 regAddr, const uint8 *pData,
+                                       uint16 len)
+{
+    I2c_Status_t st;
+    if (!prv_BusLockAcquire(busIdx)) { return I2C_ERR_BUS_BUSY; }
+    st = prv_WriteReg16Impl(busIdx, addr7bit, regAddr, pData, len);
+    prv_BusLockRelease(busIdx);
+    return st;
+}
+
+static I2c_Status_t prv_ApmlReadByteImpl(uint8 addr7bit, uint8 regAddr, uint8 *pData)
 {
     /* SB-TSI (PPR §5.2): combined-format repeated start is UNSUPPORTED —
      * undefined behavior.  Use Send Byte (pointer load, STOP) then a
@@ -673,14 +944,25 @@ I2c_Status_t I2cMaster_ApmlReadByte(uint8 addr7bit, uint8 regAddr, uint8 *pData)
     return st;
 }
 
-I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
-                                    uint8 regAddr, uint8 *pData)
+I2c_Status_t I2cMaster_ApmlReadByte(uint8 addr7bit, uint8 regAddr, uint8 *pData)
+{
+    I2c_Status_t st;
+    if (!prv_BusLockAcquire(1u)) { return I2C_ERR_BUS_BUSY; }
+    st = prv_ApmlReadByteImpl(addr7bit, regAddr, pData);
+    prv_BusLockRelease(1u);
+    return st;
+}
+
+static I2c_Status_t prv_ReadCmd8Impl(uint8 busIdx, uint8 addr7bit,
+                                     uint8 cmd, uint8 *pBuf, uint16 len)
 {
     IfxI2c_I2c *bus;
     IfxI2c_I2c_deviceConfig devCfg;
     IfxI2c_I2c_Device dev;
     I2c_Status_t st;
 
+    if ((pBuf == NULL_PTR) || (len == 0u) || (busIdx > 1u))
+        return I2C_ERR_BUS_BUSY;
     if (!prv_WaitBusIdle(busIdx, I2C_MASTER_TIMEOUT_MS))
         return I2C_ERR_BUS_BUSY;
     bus = (busIdx == 0u) ? &s_i2cHandle : &s_i2c1Handle;
@@ -690,13 +972,34 @@ I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
     IfxI2c_I2c_initDevice(&dev, &devCfg);
 
     prv_LockBusForMaster(busIdx, &dev);
-    st = prv_Write2Bounded(&dev, (volatile uint8 *)&regAddr, 1);
+    st = prv_Write2Bounded(&dev, (volatile uint8 *)&cmd, 1);
     if (st != I2C_OK)
     {
         prv_UnlockBus(busIdx);
         return st;
     }
-    st = prv_Read2Bounded(&dev, (volatile uint8 *)pData, 1);
+    st = prv_Read2Bounded(&dev, (volatile uint8 *)pBuf, (Ifx_SizeT)len);
+    if (st == I2C_OK)
+    {
+        st = prv_EndWithStop(&dev);
+    }
     prv_UnlockBus(busIdx);
     return st;
+}
+
+I2c_Status_t I2cMaster_ReadCmd8_Bus(uint8 busIdx, uint8 addr7bit,
+                                    uint8 cmd, uint8 *pBuf, uint16 len)
+{
+    I2c_Status_t st;
+    if (busIdx > 1u) { return I2C_ERR_BUS_BUSY; }
+    if (!prv_BusLockAcquire(busIdx)) { return I2C_ERR_BUS_BUSY; }
+    st = prv_ReadCmd8Impl(busIdx, addr7bit, cmd, pBuf, len);
+    prv_BusLockRelease(busIdx);
+    return st;
+}
+
+I2c_Status_t I2cMaster_ReadReg8_Bus(uint8 busIdx, uint8 addr7bit,
+                                    uint8 regAddr, uint8 *pData)
+{
+    return I2cMaster_ReadCmd8_Bus(busIdx, addr7bit, regAddr, pData, 1u);
 }
