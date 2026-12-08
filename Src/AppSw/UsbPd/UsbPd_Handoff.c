@@ -455,8 +455,22 @@ static void prv_RecordTiming(uint8 mode, uint32 ms)
     s_cfgCount[mode]++;
 }
 
+/* Last idle-service status logged per device, so an unchanging interrupt
+ * state is reported once rather than at the idle-service cadence. */
+static uint8   s_idleIntLast[CYPD_DEVICE_COUNT];
+static boolean s_idleXbarLast[CYPD_DEVICE_COUNT];
+static boolean s_idleLogValid[CYPD_DEVICE_COUNT];
+
 /* Service USBC_PD_INT when no command is in flight, so stale sources are
- * cleared and the crossbar-ready state is mirrored on every change. */
+ * cleared and the crossbar-ready state is mirrored on every change.
+ *
+ * The real-time crossbar status (b7) and the crossbar state-change notice
+ * (b0) are housekeeping, not EC actions. With a port detached or not yet
+ * configured the APU re-raises the state-change bit continuously, holding
+ * USBC_PD_INT asserted, so this path keeps running at its cadence. We still
+ * read every time (to catch a real command-complete / transfer-error /
+ * mailbox source), but only log when the reported state actually changes -
+ * never a flood of the identical line. */
 static void prv_ServiceIdleInt(void)
 {
     uint8 i;
@@ -465,17 +479,28 @@ static void prv_ServiceIdleInt(void)
     for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
     {
         boolean before = UsbPd_ApuIf_GetCrossbarMirror(i);
+        boolean repeat;
+
         if (UsbPd_ApuIf_Service(i, s_apuIndex[i], &s) != I2C_OK)
         {
             continue;
         }
-        if ((s.intStatus & ~APU_INT_CROSSBAR_STATUS) != 0u)
+
+        repeat = s_idleLogValid[i] &&
+                 (s.intStatus == s_idleIntLast[i]) &&
+                 (s.crossbarReady == s_idleXbarLast[i]);
+
+        if (((s.intStatus & ~APU_INT_CROSSBAR_STATUS) != 0u) && !repeat)
         {
             Debug_Printf("[APU 0x%02X] INT status 0x%02X crossbar=%u%s\r\n",
                          (unsigned)UsbPd_ApuIf_Addr(i), (unsigned)s.intStatus,
                          (unsigned)s.crossbarReady,
                          (before != s.crossbarReady) ? " (changed)" : "");
         }
+
+        s_idleIntLast[i]  = s.intStatus;
+        s_idleXbarLast[i] = s.crossbarReady;
+        s_idleLogValid[i] = TRUE;
     }
 }
 
@@ -1148,6 +1173,9 @@ void UsbPd_Handoff_Init(void)
     memset(s_cfgLastMs, 0, sizeof(s_cfgLastMs));
     memset(s_cfgMaxMs, 0, sizeof(s_cfgMaxMs));
     memset(s_cfgCount, 0, sizeof(s_cfgCount));
+    memset(s_idleIntLast, 0, sizeof(s_idleIntLast));
+    memset(s_idleXbarLast, 0, sizeof(s_idleXbarLast));
+    memset(s_idleLogValid, 0, sizeof(s_idleLogValid));
     Debug_Printf("[HOF] hand-off init: APU path=%s, %u x %u ms, watchdog %u ms, "
                  "ready-wait %u ms\r\n",
                  (s_path == USBPD_APU_PATH_REAL) ? "real" : "stub",
@@ -1222,6 +1250,7 @@ void UsbPd_Handoff_OnDetach(uint8 devIdx)
     h->termFails   = 0u;
     h->portBounced = FALSE;
     h->bounceArmed = FALSE;
+    s_idleLogValid[devIdx] = FALSE;   /* re-log idle INT state after a reconnect */
     if ((h->state == USBPD_HOF_IDLE) || h->safeOnly ||
         (prv_DesiredMode(devIdx) == APU_MODE_SAFE))
     {
