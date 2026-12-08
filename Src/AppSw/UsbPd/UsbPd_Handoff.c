@@ -117,6 +117,7 @@ typedef struct
     uint32  rejects;
     uint32  apuOff;
     uint32  aborts;
+    uint32  resultWrFails;  /* result-byte (0x103F) write to the PD rejected */
 } UsbPd_HofPort_t;
 
 static UsbPd_HofPort_t      s_hof[CYPD_DEVICE_COUNT];
@@ -247,7 +248,9 @@ static void prv_ReportToPd(uint8 devIdx, uint8 result)
     }
     if (Cypd_HpiWrite(devIdx, HPI_REG_APU_RESULT, &result, 1u) != CYPD_OK)
     {
-        Debug_Printf("[HOF %s] result write 0x103F FAILED\r\n", name);
+        s_hof[devIdx].resultWrFails++;
+        Debug_Printf("[HOF %s] result write 0x103F FAILED (total %u)\r\n",
+                     name, (unsigned)s_hof[devIdx].resultWrFails);
         prv_NvFault(devIdx, 0x34u);
     }
     if (Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u) != CYPD_OK)
@@ -1105,20 +1108,23 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
                      name, (unsigned)alt, (unsigned)vbus);
     }
 
-    Debug_Printf("[HOF %s]   state=%s APU-mode=%s P15.5=%s crossbar=%u path=%s "
-                 "req=%u ok=%u to=%u nak=%u rej=%u off=%u abort=%u\r\n", name,
+    Debug_Printf("[HOF %s]   state=%s APU-mode=%s P15.5=%s xbarMirror=%u path=%s\r\n",
+                 name,
                  UsbPd_Handoff_StateName(s_hof[devIdx].state),
                  prv_ModeName(s_hof[devIdx].lastMode),
                  UsbPdManager_IsApuReady() ? "high" : "low",
                  (unsigned)UsbPd_ApuIf_GetCrossbarMirror(devIdx),
-                 (s_path == USBPD_APU_PATH_REAL) ? "real" : "stub",
+                 (s_path == USBPD_APU_PATH_REAL) ? "real" : "stub");
+    Debug_Printf("[HOF %s]   counters: req=%u ok=%u timeout=%u nak=%u reject=%u "
+                 "apuOff=%u abort=%u resWrFail=%u\r\n", name,
                  (unsigned)s_hof[devIdx].requests,
                  (unsigned)s_hof[devIdx].completions,
                  (unsigned)s_hof[devIdx].timeouts,
                  (unsigned)s_hof[devIdx].naks,
                  (unsigned)s_hof[devIdx].rejects,
                  (unsigned)s_hof[devIdx].apuOff,
-                 (unsigned)s_hof[devIdx].aborts);
+                 (unsigned)s_hof[devIdx].aborts,
+                 (unsigned)s_hof[devIdx].resultWrFails);
     Debug_Printf("[HOF %s]   terminal-fail recovery: termFails=%u bounceArmed=%u "
                  "portBounced=%u\r\n", name,
                  (unsigned)s_hof[devIdx].termFails,
@@ -1533,6 +1539,7 @@ void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out)
     out->rejects       = h->rejects;
     out->apuOff        = h->apuOff;
     out->aborts        = h->aborts;
+    out->resultWrFails = h->resultWrFails;
 }
 
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void)   { return s_apuMode; }

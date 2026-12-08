@@ -81,6 +81,7 @@ typedef struct
     uint32  rejects;
     uint32  apuOff;
     uint32  aborts;
+    uint32  resultWrFails;  /* result-byte (0x103F) write to the PD rejected */
 } UsbPd_HofStatus_t;
 
 /** Timing parameters (build defaults, adjustable at run time). */

@@ -550,6 +550,26 @@ static void prv_UsbPdDumpDevice(uint8 devIdx)
 
     Debug_Printf("[USBPD DUMP %s (0x%02X)]\r\n", d->name, (unsigned)d->i2cAddr);
 
+    {
+        uint16 mode = 0u;
+        uint16 sid  = 0u;
+        uint8  boot = 0u;
+        Cypd_Status_t dms = Cypd_ReadDeviceMode(devIdx, &mode);
+        (void)Cypd_ReadSiliconId(devIdx, &sid);
+        (void)Cypd_HpiRead(devIdx, HPI_REG_BOOT_MODE_REASON, &boot, 1u);
+        if (dms == CYPD_OK)
+        {
+            Debug_Printf("  DEVICE_MODE 0x0000: 0x%04X (%s)   SILICON_ID 0x0002: 0x%04X"
+                         "   boot-reason 0x0001: 0x%02X\r\n",
+                         (unsigned)mode, Cypd_ImageName(Cypd_DecodeImage(mode)),
+                         (unsigned)sid, (unsigned)boot);
+        }
+        else
+        {
+            Debug_Printf("  DEVICE_MODE 0x0000: read error (%d)\r\n", (int)dms);
+        }
+    }
+
     Debug_Printf("  INT# pin P%u.%u      : %s   manager sees asserted: %s\r\n",
                  (unsigned)d->intPin.portIdx, (unsigned)d->intPin.pinIdx,
                  prv_ReadPin(&d->intPin) ? "high" : "low ",
@@ -691,29 +711,50 @@ static void prv_CmdUsbPd(const char *args)
                 if (only >= CYPD_DEVICE_COUNT) { only = 0u; }
             }
 
-            Debug_Print("================ USB-PD FULL TRACE (read-only) ================\r\n");
-            Debug_Print("-- 1) PD over HPI: DEVICE_MODE/FW, INTR_REG, RESPONSE, PD_RESPONSE, "
-                        "Type-C/PD status --\r\n");
+            Debug_Print("\r\n");
+            Debug_Print("================= USB-PD FULL TRACE (read-only) =================\r\n");
+            Debug_Printf("  chain: PD controller (HPI) <-> AURIX EC <-> APU USB-PD "
+                         "<-> display\r\n");
+            Debug_Printf("  uptime=%u ms   ports traced: %s\r\n",
+                         (unsigned)Stm_GetTimeMs(),
+                         one ? ((only == 0u) ? "0 only" : "1 only") : "0 and 1");
+            Debug_Print("  read-only: nothing here acknowledges or consumes a message\r\n");
+            Debug_Print("-----------------------------------------------------------------\r\n");
+
+            Debug_Print("\r\n[1] PD over HPI  (what the PD controller reports to the EC)\r\n");
+            Debug_Print("     DEVICE_MODE/SILICON_ID, INTR_REG, RESPONSE/PD_RESPONSE, "
+                        "Type-C + PD status\r\n");
             prv_CmdUsbPdDump();
-            Debug_Print("-- 2) Interrupts & signals: INTR# P10.7, USBC_PD_INT P10.8, "
-                        "APU_RST# P15.5, ERU/ISR --\r\n");
+
+            Debug_Print("\r\n[2] Interrupts & signals  (the wires between the three chips)\r\n");
+            Debug_Print("     INTR# P10.7, USBC_PD_INT P10.8, APU_RST# P15.5, ERU edges, "
+                        "I2C bus health\r\n");
             prv_CmdUsbPd("int");
+
             for (p = 0u; p < CYPD_DEVICE_COUNT; p++)
             {
                 if (one && (p != only)) { continue; }
-                Debug_Printf("-- 3) Hand-off area port %u: 0x1038..0x103C payload, "
-                             "0x103D Busy, 0x103F result (decoded) --\r\n", (unsigned)p);
+                Debug_Printf("\r\n[3] Hand-off mailbox, port %u  (the 0x1038 area the PD "
+                             "and EC share)\r\n", (unsigned)p);
+                Debug_Print("     0x1038..103C payload, 0x103D Busy, 0x103F result "
+                            "(decoded)\r\n");
                 UsbPd_Handoff_Capture(p);
             }
-            Debug_Print("-- 4) APU interface: Type-5 A2h (int status), Type-3 80h "
-                        "(port status + Crossbar-Ready), configure times --\r\n");
+
+            Debug_Print("\r\n[4] APU interface  (what the EC reads back from the APU USB-PD)\r\n");
+            Debug_Print("     Type-5 A2h int status, Type-3 80h port status + "
+                        "Crossbar-Ready, configure times\r\n");
             prv_CmdUsbPd("apustat");
-            Debug_Print("-- 5) Hand-off state machine: state, APU mode, result, counters --\r\n");
+
+            Debug_Print("\r\n[5] Hand-off state machine  (the EC's own view per port)\r\n");
+            Debug_Print("     state, APU mode, last result, per-port counters\r\n");
             prv_CmdUsbPd("handoff");
-            Debug_Print("-- 6) Virtual HPD: gates (crossbar-DP, SoC-on), pin levels, "
-                        "IRQ counters --\r\n");
+
+            Debug_Print("\r\n[6] Virtual HPD  (the DP hot-plug line the EC drives to the APU)\r\n");
+            Debug_Print("     gates (crossbar-DP, SoC-on), pin level, IRQ counters\r\n");
             prv_CmdUsbPd("hpd");
-            Debug_Print("===============================================================\r\n");
+
+            Debug_Print("\r\n================= end of USB-PD trace ===========================\r\n\r\n");
             return;
         }
     }
@@ -760,8 +801,21 @@ static void prv_CmdUsbPd(const char *args)
         Debug_Printf("  P10.7 PD ALERT#    : %s\r\n",
                      prv_ReadPin(&PIN_USBC_PD_ALERT_L) ? "high (idle)"
                                                        : "low (asserted)");
-        Debug_Printf("  P10.8 USBC_PD_INT  : %s\r\n", s.apuIntLevel ? "high" : "low");
+        Debug_Printf("  P10.8 USBC_PD_INT  : %s%s\r\n", s.apuIntLevel ? "high" : "low",
+                     s.apuIntLevel ? " (APU has a pending source)" : " (idle)");
         Debug_Printf("  P15.5 APU ready    : %s\r\n", s.apuReady ? "yes" : "no");
+        {
+            uint32 to0 = 0u, lw0 = 0u, tx0 = 0u, xt0 = 0u;
+            uint32 to1 = 0u, lw1 = 0u, tx1 = 0u, xt1 = 0u;
+            I2cMaster_GetStats(0u, &to0, &lw0, &tx0, &xt0);
+            I2cMaster_GetStats(1u, &to1, &lw1, &tx1, &xt1);
+            Debug_Printf("  I2C0 (HPI/APU)     : xfers=%u timeouts/reinit=%u "
+                         "longest wait=%u ms (limit %u ms)\r\n",
+                         (unsigned)tx0, (unsigned)to0, (unsigned)lw0, (unsigned)xt0);
+            Debug_Printf("  I2C1 (APML)        : xfers=%u timeouts/reinit=%u "
+                         "longest wait=%u ms (limit %u ms)\r\n",
+                         (unsigned)tx1, (unsigned)to1, (unsigned)lw1, (unsigned)xt1);
+        }
         return;
     }
     {
@@ -903,23 +957,36 @@ static void prv_CmdUsbPd(const char *args)
                          (unsigned)UsbPd_ApuIf_IntAsserted());
             if (UsbPd_ApuIf_ReadIntStatus(port, &st5) == I2C_OK)
             {
-                Debug_Printf("  Type-5 = 0x%02X: crossbar=%u mailbox=%u xferErr=%u "
-                             "cmdDone=%u xbarChange=%u\r\n", (unsigned)st5,
+                Debug_Printf("  Type-5 (A2h) = 0x%02X: PHY_Crossbar_Status(b7)=%u "
+                             "mailbox(b3)=%u xferErr(b2)=%u cmdDone(b1)=%u "
+                             "xbarChange(b0)=%u\r\n", (unsigned)st5,
                              (unsigned)((st5 >> 7) & 1u), (unsigned)((st5 >> 3) & 1u),
                              (unsigned)((st5 >> 2) & 1u), (unsigned)((st5 >> 1) & 1u),
                              (unsigned)(st5 & 1u));
             }
             else
             {
-                Debug_Print("  Type-5 read FAILED (APU target not answering)\r\n");
+                Debug_Print("  Type-5 (A2h) read FAILED (APU target not answering)\r\n");
             }
             UsbPd_ApuIf_GetStats(port, &a);
-            Debug_Printf("  writes=%u wErr=%u reads=%u rErr=%u mailbox=%u errFlag=%u\r\n",
+            Debug_Printf("  Type-3 (80h) = %02X %02X %02X: Crossbar_Ready(USB_PD_Status "
+                         "b5)=%u Error(b0)=%u port0-cmd=%u port1-cmd=%u\r\n",
+                         a.lastT3[0], a.lastT3[1], a.lastT3[2],
+                         (unsigned)((a.lastT3[0] >> 5) & 1u),
+                         (unsigned)(a.lastT3[0] & 1u),
+                         (unsigned)((a.lastT3[1] >> 6) & 3u),
+                         (unsigned)((a.lastT3[2] >> 6) & 3u));
+            Debug_Print("    note: two crossbar views - PHY_Crossbar_Status (Type-5 b7, "
+                        "real-time) vs Crossbar_Ready (Type-3 b5, configured). The EC "
+                        "write-gate uses the mirror below.\r\n");
+            Debug_Printf("    crossbar mirror (write-gate) = %u   port0-cmd/port1-cmd: "
+                         "0=in-progress 1=complete 2=timeout\r\n",
+                         (unsigned)UsbPd_ApuIf_GetCrossbarMirror(port));
+            Debug_Printf("  I2C to APU: writes=%u wErr=%u reads=%u rErr=%u mailbox=%u "
+                         "errFlag=%u\r\n",
                          (unsigned)a.writes, (unsigned)a.writeErrors,
                          (unsigned)a.reads, (unsigned)a.readErrors,
                          (unsigned)a.mailboxReads, (unsigned)a.errorFlags);
-            Debug_Printf("  last Type-3 = %02X %02X %02X\r\n",
-                         a.lastT3[0], a.lastT3[1], a.lastT3[2]);
             Debug_Print("  APU configure time (Type-1 write -> Command Complete):\r\n");
             for (m = 0u; m < 5u; m++)
             {
@@ -1006,14 +1073,23 @@ static void prv_CmdUsbPd(const char *args)
     {
         UsbPd_HofCfg_t c;
         UsbPd_Handoff_GetCfg(&c);
-        Debug_Printf("[USBPD HANDOFF] APU path=%s (stub %s/%u ms), %u x %u ms, "
-                     "watchdog %u ms, ready-wait %u ms\r\n",
-                     (UsbPd_Handoff_GetApuPath() == USBPD_APU_PATH_REAL) ? "real" : "stub",
-                     (UsbPd_Handoff_GetApuMode() == USBPD_APU_STUB_COMPLETE)
-                         ? "complete" : "timeout",
-                     (unsigned)UsbPd_Handoff_GetApuDelayMs(),
-                     (unsigned)c.attempts, (unsigned)c.attemptTimeoutMs,
-                     (unsigned)c.watchdogMs, (unsigned)c.readyWaitMs);
+        if (UsbPd_Handoff_GetApuPath() == USBPD_APU_PATH_REAL)
+        {
+            Debug_Printf("[USBPD HANDOFF] APU path=REAL (Type-1 writes go to the APU), "
+                         "%u x %u ms/cmd, watchdog %u ms, ready-wait %u ms\r\n",
+                         (unsigned)c.attempts, (unsigned)c.attemptTimeoutMs,
+                         (unsigned)c.watchdogMs, (unsigned)c.readyWaitMs);
+        }
+        else
+        {
+            Debug_Printf("[USBPD HANDOFF] APU path=STUB (%s/%u ms, no real APU), "
+                         "%u x %u ms/cmd, watchdog %u ms, ready-wait %u ms\r\n",
+                         (UsbPd_Handoff_GetApuMode() == USBPD_APU_STUB_COMPLETE)
+                             ? "complete" : "timeout",
+                         (unsigned)UsbPd_Handoff_GetApuDelayMs(),
+                         (unsigned)c.attempts, (unsigned)c.attemptTimeoutMs,
+                         (unsigned)c.watchdogMs, (unsigned)c.readyWaitMs);
+        }
         for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
         {
             UsbPd_HofStatus_t hs;
@@ -1029,12 +1105,13 @@ static void prv_CmdUsbPd(const char *args)
                          hs.replayPending ? "  re-apply pending" : "",
                          hs.safeStep ? "  (Safe step)" : "");
             Debug_Printf("          req=%u ok=%u to=%u nak=%u rej=%u off=%u abort=%u "
-                         "busy=%u owned=%u payload=%02X %02X %02X %02X %02X (%u ms)\r\n",
+                         "resWrFail=%u busy=%u owned=%u payload=%02X %02X %02X %02X %02X "
+                         "(%u ms)\r\n",
                          (unsigned)hs.requests, (unsigned)hs.completions,
                          (unsigned)hs.timeouts, (unsigned)hs.naks,
                          (unsigned)hs.rejects, (unsigned)hs.apuOff,
-                         (unsigned)hs.aborts, (unsigned)hs.busy,
-                         (unsigned)hs.pdOwned,
+                         (unsigned)hs.aborts, (unsigned)hs.resultWrFails,
+                         (unsigned)hs.busy, (unsigned)hs.pdOwned,
                          hs.payload[0], hs.payload[1], hs.payload[2],
                          hs.payload[3], hs.payload[4], (unsigned)hs.elapsedMs);
         }

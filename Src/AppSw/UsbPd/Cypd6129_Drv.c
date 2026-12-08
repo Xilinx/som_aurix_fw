@@ -356,6 +356,24 @@ Cypd_Status_t Cypd_ReadDeviceMode(uint8 devIdx, uint16 *pMode)
     return CYPD_OK;
 }
 
+Cypd_Status_t Cypd_ReadSiliconId(uint8 devIdx, uint16 *pId)
+{
+    uint8 buf[2];
+    Cypd_Status_t st;
+
+    if ((devIdx >= CYPD_DEVICE_COUNT) || (pId == NULL_PTR))
+    {
+        return CYPD_ERR_INVALID;
+    }
+    st = Cypd_HpiRead(devIdx, HPI_REG_SILICON_ID, buf, 2u);
+    if (st != CYPD_OK)
+    {
+        return st;
+    }
+    *pId = (uint16)(((uint16)buf[1] << 8u) | (uint16)buf[0]);
+    return CYPD_OK;
+}
+
 /*
  * Software device reset over HPI (RESET register 0x0008). On this board the
  * PD controllers have no hardware reset line wired to the EC, so we cannot

@@ -160,6 +160,9 @@ Cypd_Status_t Cypd_HpiInit(uint8 devIdx);
 Cypd_Status_t  Cypd_ReadDeviceMode(uint8 devIdx, uint16 *pMode);
 Cypd_FwImage_t Cypd_DecodeImage(uint16 mode);
 const char    *Cypd_ImageName(Cypd_FwImage_t img);
+
+/** @brief Read the 2-byte SILICON_ID (0x0002). */
+Cypd_Status_t  Cypd_ReadSiliconId(uint8 devIdx, uint16 *pId);
 const char    *Cypd_EventName(uint8 code);   /* human name for a message code */
 
 /** Read and decode the port status (Type-C + roles + VBUS). */
