@@ -100,6 +100,9 @@ typedef struct
     boolean abortReq;       /* detach: stop after the current attempt       */
     boolean replayPending;  /* re-apply desired state once the APU is ready */
     boolean heldNoted;
+    uint8   termFails;      /* consecutive terminal failures on this port    */
+    boolean bounceArmed;    /* bounce the port once the PD Safe handoff ends */
+    boolean portBounced;    /* already bounced this episode: next fail = down */
     uint32  tStartMs;
     uint32  tCmdMs;
     uint32  tSafeDoneMs;
@@ -164,6 +167,7 @@ const char *UsbPd_Handoff_ResultName(uint8 r)
         case HPI_APU_RESULT_TIMEOUT: return "TIMEOUT";
         case HPI_APU_RESULT_REJECT:  return "REJECT";
         case HPI_APU_RESULT_APU_OFF: return "APU_OFF";
+        case HPI_APU_RESULT_ABORTED: return "ABORTED";
         default:                     return "?";
     }
 }
@@ -300,6 +304,32 @@ static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
                              boolean safeOnly, uint8 forcedResult,
                              const char *why);
 
+/* Terminal-failure recovery (Wes agreed design): cycle the PD port once -
+ * PORT_DISABLE (PD_CONTROL 0x11), a short settle, then PORT_ENABLE
+ * (PDPORT_ENABLE 0x002C = 0x01). The PD renegotiates and sends a fresh 0xE0.
+ * Blocking, but only on this rare recovery path. */
+static void prv_BouncePort(uint8 devIdx)
+{
+    const char *name = prv_Name(devIdx);
+    uint8 dis = HPI_PDCMD_PORT_DISABLE;
+    uint8 en  = HPI_PDPORT_ENABLE_PORT0;
+
+    Debug_Printf("[HOF %s] terminal-failure recovery: bouncing the port "
+                 "(PORT_DISABLE -> PDPORT_ENABLE)\r\n", name);
+    if (Cypd_HpiWrite(devIdx, HPI_REG_PD_CONTROL, &dis, 1u) != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s] PORT_DISABLE (0x1006=0x11) write failed\r\n", name);
+    }
+    Stm_DelayMs(5u);    /* let the port reach Deep Sleep before re-enabling */
+    if (Cypd_HpiWrite(devIdx, HPI_REG_PDPORT_ENABLE, &en, 1u) != CYPD_OK)
+    {
+        Debug_Printf("[HOF %s] PDPORT_ENABLE (0x002C=0x01) write failed\r\n", name);
+    }
+    s_hof[devIdx].lastMode = APU_MODE_UNKNOWN;
+    UsbPd_Hpd_SetCrossbarDp(devIdx, FALSE);
+    prv_NvFault(devIdx, 0x3Au);
+}
+
 static void prv_Finish(uint8 devIdx, uint8 result)
 {
     UsbPd_HofPort_t *h = &s_hof[devIdx];
@@ -318,6 +348,7 @@ static void prv_Finish(uint8 devIdx, uint8 result)
         case HPI_APU_RESULT_TIMEOUT: h->timeouts++;    prv_NvFault(devIdx, 0x31u); break;
         case HPI_APU_RESULT_REJECT:  h->rejects++;     prv_NvFault(devIdx, 0x36u); break;
         case HPI_APU_RESULT_APU_OFF: h->apuOff++;      prv_NvFault(devIdx, 0x37u); break;
+        case HPI_APU_RESULT_ABORTED: prv_NvFault(devIdx, 0x39u); break;
         default: break;
     }
 
@@ -334,6 +365,44 @@ static void prv_Finish(uint8 devIdx, uint8 result)
     Debug_Printf("[HOF %s] -> IDLE: result %s, APU mode %s, %u ms\r\n", name,
                  UsbPd_Handoff_ResultName(result), prv_ModeName(h->lastMode),
                  (unsigned)(Stm_GetTimeMs() - h->tStartMs));
+
+    /* Terminal-failure recovery (Wes agreed design). A genuine APU failure
+     * (TIMEOUT/NAK) after both attempts arms a one-time port bounce, done once
+     * the PD's own Safe handoff completes. A real mode that succeeds, or an
+     * unplug, clears the episode. A second terminal failure after the bounce
+     * leaves the port down until a physical replug. */
+    if ((result == HPI_APU_RESULT_TIMEOUT) || (result == HPI_APU_RESULT_NAK))
+    {
+        h->termFails++;
+        if (!h->portBounced)
+        {
+            h->bounceArmed = TRUE;
+            Debug_Printf("[HOF %s] terminal failure #%u: will bounce the port after "
+                         "the PD Safe handoff\r\n", name, (unsigned)h->termFails);
+        }
+        else
+        {
+            Debug_Printf("[HOF %s] terminal failure #%u after a bounce: port DOWN, "
+                         "physical replug required\r\n", name, (unsigned)h->termFails);
+            prv_NvFault(devIdx, 0x3Bu);
+        }
+    }
+    else if (result == HPI_APU_RESULT_OK)
+    {
+        uint8 doneMode = prv_DesiredMode(devIdx);
+        if (h->bounceArmed && h->pdOwned && (doneMode == APU_MODE_SAFE))
+        {
+            h->bounceArmed = FALSE;
+            h->portBounced = TRUE;
+            prv_BouncePort(devIdx);
+        }
+        else if (doneMode != APU_MODE_SAFE)
+        {
+            h->termFails   = 0u;    /* a real mode succeeded: episode cleared */
+            h->portBounced = FALSE;
+            h->bounceArmed = FALSE;
+        }
+    }
 
     h->state      = USBPD_HOF_IDLE;
     h->safeStep   = FALSE;
@@ -554,7 +623,7 @@ static void prv_AttemptFailed(uint8 devIdx, uint8 result, const char *why)
     h->safeDone = FALSE;
     if (h->abortReq && !h->safeOnly)
     {
-        prv_ConvertToSafe(devIdx, HPI_APU_RESULT_REJECT, "abort");
+        prv_ConvertToSafe(devIdx, HPI_APU_RESULT_ABORTED, "abort");
         return;
     }
     if (h->attempt < s_cfg.attempts)
@@ -599,7 +668,7 @@ static void prv_CommandDone(uint8 devIdx)
         {
             /* Already in Safe: the detach abort is satisfied. */
             h->aborts++;
-            prv_Finish(devIdx, HPI_APU_RESULT_REJECT);
+            prv_Finish(devIdx, HPI_APU_RESULT_ABORTED);
             return;
         }
         h->state = USBPD_HOF_PENDING;
@@ -614,7 +683,7 @@ static void prv_CommandDone(uint8 devIdx)
     }
     if (h->abortReq && !h->safeOnly && (mode != APU_MODE_SAFE))
     {
-        prv_ConvertToSafe(devIdx, HPI_APU_RESULT_REJECT, "abort");
+        prv_ConvertToSafe(devIdx, HPI_APU_RESULT_ABORTED, "abort");
         return;
     }
     prv_Finish(devIdx, HPI_APU_RESULT_OK);
@@ -700,7 +769,7 @@ static boolean prv_TryDispatch(uint8 devIdx)
         }
         else
         {
-            prv_ConvertToSafe(devIdx, HPI_APU_RESULT_REJECT, "detach");
+            prv_ConvertToSafe(devIdx, HPI_APU_RESULT_ABORTED, "detach");
         }
     }
 
@@ -1012,7 +1081,7 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
     }
 
     Debug_Printf("[HOF %s]   state=%s APU-mode=%s P15.5=%s crossbar=%u path=%s "
-                 "req=%u ok=%u to=%u nak=%u rej=%u off=%u\r\n", name,
+                 "req=%u ok=%u to=%u nak=%u rej=%u off=%u abort=%u\r\n", name,
                  UsbPd_Handoff_StateName(s_hof[devIdx].state),
                  prv_ModeName(s_hof[devIdx].lastMode),
                  UsbPdManager_IsApuReady() ? "high" : "low",
@@ -1023,7 +1092,13 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
                  (unsigned)s_hof[devIdx].timeouts,
                  (unsigned)s_hof[devIdx].naks,
                  (unsigned)s_hof[devIdx].rejects,
-                 (unsigned)s_hof[devIdx].apuOff);
+                 (unsigned)s_hof[devIdx].apuOff,
+                 (unsigned)s_hof[devIdx].aborts);
+    Debug_Printf("[HOF %s]   terminal-fail recovery: termFails=%u bounceArmed=%u "
+                 "portBounced=%u\r\n", name,
+                 (unsigned)s_hof[devIdx].termFails,
+                 (unsigned)s_hof[devIdx].bounceArmed,
+                 (unsigned)s_hof[devIdx].portBounced);
 }
 
 void UsbPd_Handoff_RunLive(uint8 devIdx)
@@ -1143,6 +1218,10 @@ void UsbPd_Handoff_OnDetach(uint8 devIdx)
     }
     h = &s_hof[devIdx];
     h->replayPending = FALSE;
+    /* A real unplug clears the terminal-failure episode (Wes agreed design). */
+    h->termFails   = 0u;
+    h->portBounced = FALSE;
+    h->bounceArmed = FALSE;
     if ((h->state == USBPD_HOF_IDLE) || h->safeOnly ||
         (prv_DesiredMode(devIdx) == APU_MODE_SAFE))
     {
@@ -1281,7 +1360,7 @@ void UsbPd_Handoff_StartupReconcile(void)
         else
         {
             prv_StartRequest(i, buf, 1u, FALSE, TRUE, TRUE,
-                             HPI_APU_RESULT_REJECT, "stale Busy, APU to Safe");
+                             HPI_APU_RESULT_ABORTED, "stale Busy, APU to Safe");
         }
     }
 }

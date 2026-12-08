@@ -166,32 +166,34 @@ void UsbPd_Hpd_ProcessEvent(uint8 portIdx, UsbPd_HpdEvent_t event)
     switch (event)
     {
         case HPD_EVENT_HIGH:
-        case HPD_EVENT_IRQ:
             if (!h->st.pdLevel)
             {
                 h->st.pdLevel = TRUE;
                 h->desiredSinceMs = h->st.lastEventMs;
             }
-            if (event == HPD_EVENT_IRQ)
-            {
-                if (!h->st.pinLevel)
-                {
-                    h->st.irqAbsorbed++;
-                    Debug_Printf("[HPD] Port %u: IRQ while HPD low - absorbed\r\n",
-                                 (unsigned)portIdx);
-                }
-                else if (h->st.irqQueued >= HPD_IRQ_QUEUE_MAX)
-                {
-                    h->st.irqDropped++;
-                    Debug_Printf("[HPD] Port %u: IRQ queue full - dropped\r\n",
-                                 (unsigned)portIdx);
-                }
-                else
-                {
-                    h->st.irqQueued++;
-                }
-            }
             prv_Apply(portIdx);
+            break;
+
+        case HPD_EVENT_IRQ:
+            /* VESA IRQ_HPD is only meaningful while HPD is high. An IRQ that
+             * arrives while the pin is low is ignored (Wes, agreed design):
+             * it does not set the desired level, so it can never raise HPD. */
+            if (!h->st.pinLevel)
+            {
+                h->st.irqAbsorbed++;
+                Debug_Printf("[HPD] Port %u: IRQ while HPD low - ignored\r\n",
+                             (unsigned)portIdx);
+            }
+            else if (h->st.irqQueued >= HPD_IRQ_QUEUE_MAX)
+            {
+                h->st.irqDropped++;
+                Debug_Printf("[HPD] Port %u: IRQ queue full - dropped\r\n",
+                             (unsigned)portIdx);
+            }
+            else
+            {
+                h->st.irqQueued++;
+            }
             (void)prv_TrySendIrq(portIdx);
             break;
 

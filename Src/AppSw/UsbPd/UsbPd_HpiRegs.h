@@ -49,6 +49,7 @@
 #define HPI_REG_BOOT_MODE_REASON    0x0001u  /* R  : 1 byte, why in boot   */
 #define HPI_REG_SILICON_ID          0x0002u  /* R  : 2-byte silicon ID     */
 #define HPI_REG_INTR_REG            0x0006u  /* RW : interrupt status, W1C */
+#define HPI_REG_PDPORT_ENABLE       0x002Cu  /* RW : per-port enable mask  */
 #define HPI_REG_JUMP_TO_BOOT        0x0007u  /* W  : jump to bootloader    */
 #define HPI_REG_RESET               0x0008u  /* W  : device/I2C reset      */
 #define HPI_REG_RESPONSE            0x007Eu  /* R  : DEVICE response/event */
@@ -85,8 +86,9 @@
 #define HPI_APU_RESULT_OK           0x00u
 #define HPI_APU_RESULT_NAK          0x01u   /* APU target did not ACK       */
 #define HPI_APU_RESULT_TIMEOUT      0x02u   /* no Command Complete in time  */
-#define HPI_APU_RESULT_REJECT       0x03u   /* refused / aborted / invalid  */
+#define HPI_APU_RESULT_REJECT       0x03u   /* refused / invalid payload    */
 #define HPI_APU_RESULT_APU_OFF      0x04u   /* APU in reset or not ready    */
+#define HPI_APU_RESULT_ABORTED      0x05u   /* detach or stale Busy (diag.) */
 
 /* ---------------------------------------------------------------------- */
 /*  Helper: turn a port-0 address into the address for a given port.      */
@@ -153,6 +155,8 @@
 /*  EVENT_MASK must be written BEFORE this command.                        */
 /* ====================================================================== */
 #define HPI_PDCMD_EC_INIT_COMPLETE  0x10u
+#define HPI_PDCMD_PORT_DISABLE      0x11u   /* disable Type-C + PD on the port */
+#define HPI_PDPORT_ENABLE_PORT0     0x01u   /* PDPORT_ENABLE mask, single port */
 
 /* ====================================================================== */
 /*  EVENT_MASK value (spec Table 87, 4 bytes, port-0 address 0x1024)      */

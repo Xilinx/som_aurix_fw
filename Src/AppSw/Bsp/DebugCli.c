@@ -194,6 +194,7 @@ static void prv_CmdHelp(void)
         "  fusa        FUSA_SPI register dump\r\n"
         "  bist        POST/BIST status\r\n"
         "  usbpd       USB PD port states ('usbpd reinit' to retry init,\r\n"
+        "              'usbpd trace [port]' full read-only trace of the whole chain,\r\n"
         "              'usbpd dump' snapshot, 'usbpd int [reset]' ERU stats,\r\n"
         "              'usbpd e0 [port]' inject a canned 0xE0 hand-off,\r\n"
         "              'usbpd e0 live [port]' run the real PD payload,\r\n"
@@ -664,6 +665,57 @@ static void prv_CmdUsbPd(const char *args)
     {
         prv_CmdUsbPdDump();
         return;
+    }
+    {
+        /* usbpd trace [port] : one-shot, read-only trace of the whole chain in
+         * one go - PD-over-HPI registers (DEVICE_MODE/FW, INTR_REG, RESPONSE,
+         * PD_RESPONSE, Type-C/PD status), the interrupts and signals (P10.7,
+         * P10.8, P15.5, ERU/ISR), the 0x1038 hand-off area (payload + Busy +
+         * result, decoded), the APU interface (Type-5 A2h, Type-3 80h,
+         * Crossbar-Ready, configure times), the hand-off state machine, and the
+         * virtual HPD gates. Reuses the per-area sub-commands so nothing is
+         * acknowledged or consumed. Run it at boot, after a plug/unplug, or on
+         * an HPD event to capture the full exchange for debugging. */
+        const char *tp = prv_StartsWith(args, "trace");
+        if ((tp != NULL_PTR) && ((*tp == ' ') || (*tp == '\0')))
+        {
+            uint8 p;
+            boolean one = FALSE;
+            uint8 only = 0u;
+
+            tp = prv_SkipSpaces(tp);
+            if (*tp != '\0')
+            {
+                only = (uint8)prv_Atoi(tp);
+                one  = TRUE;
+                if (only >= CYPD_DEVICE_COUNT) { only = 0u; }
+            }
+
+            Debug_Print("================ USB-PD FULL TRACE (read-only) ================\r\n");
+            Debug_Print("-- 1) PD over HPI: DEVICE_MODE/FW, INTR_REG, RESPONSE, PD_RESPONSE, "
+                        "Type-C/PD status --\r\n");
+            prv_CmdUsbPdDump();
+            Debug_Print("-- 2) Interrupts & signals: INTR# P10.7, USBC_PD_INT P10.8, "
+                        "APU_RST# P15.5, ERU/ISR --\r\n");
+            prv_CmdUsbPd("int");
+            for (p = 0u; p < CYPD_DEVICE_COUNT; p++)
+            {
+                if (one && (p != only)) { continue; }
+                Debug_Printf("-- 3) Hand-off area port %u: 0x1038..0x103C payload, "
+                             "0x103D Busy, 0x103F result (decoded) --\r\n", (unsigned)p);
+                UsbPd_Handoff_Capture(p);
+            }
+            Debug_Print("-- 4) APU interface: Type-5 A2h (int status), Type-3 80h "
+                        "(port status + Crossbar-Ready), configure times --\r\n");
+            prv_CmdUsbPd("apustat");
+            Debug_Print("-- 5) Hand-off state machine: state, APU mode, result, counters --\r\n");
+            prv_CmdUsbPd("handoff");
+            Debug_Print("-- 6) Virtual HPD: gates (crossbar-DP, SoC-on), pin levels, "
+                        "IRQ counters --\r\n");
+            prv_CmdUsbPd("hpd");
+            Debug_Print("===============================================================\r\n");
+            return;
+        }
     }
     if (prv_StrEq(args, "hpd"))
     {
