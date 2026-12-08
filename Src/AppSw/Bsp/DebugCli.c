@@ -1254,6 +1254,13 @@ static void prv_CmdI2cStat(void)
                          "wanted the bus at once) giveups=%u maxWait=%u ms\r\n",
                          (unsigned)lc, (unsigned)lt, (unsigned)lw);
         }
+        {
+            uint32 ss = 0u, sf = 0u;
+            I2cMaster_GetStopStats(b, &ss, &sf);
+            Debug_Printf("         STOP after read: sent=%u failed=%u "
+                         "(combined write+read ends with S..Sr..P)\r\n",
+                         (unsigned)ss, (unsigned)sf);
+        }
     }
     Debug_Print("  ('i2ctmo <bus> <ms>' to adjust, 'i2cstat clear' via reset)\r\n");
 }

@@ -239,6 +239,22 @@ void I2cMaster_AbortBus(uint8 busIdx)
     if (locked) { prv_BusLockRelease(busIdx); }
 }
 
+/* End every combined write+read (repeated start) transaction with a STOP.
+ * Set to 0 to return to the old behaviour (no final STOP) for A/B testing. */
+#ifndef I2C_STOP_AFTER_COMBINED_READ
+#define I2C_STOP_AFTER_COMBINED_READ 1
+#endif
+
+static volatile uint32 s_stopSent[2];
+static volatile uint32 s_stopFail[2];
+
+void I2cMaster_GetStopStats(uint8 busIdx, uint32 *pSent, uint32 *pFailed)
+{
+    uint8 i = busIdx & 1u;
+    if (pSent   != NULL_PTR) { *pSent   = s_stopSent[i]; }
+    if (pFailed != NULL_PTR) { *pFailed = s_stopFail[i]; }
+}
+
 void I2cMaster_GetLockStats(uint8 busIdx, uint32 *pContended,
                             uint32 *pTimeouts, uint32 *pMaxWaitMs)
 {
@@ -419,6 +435,46 @@ static I2c_Status_t prv_Timeout(uint8 busIdx)
     prv_LogTimeout(busIdx);
     prv_AbortBusNoLock(busIdx);             /* caller already holds the lock */
     return I2C_ERR_TIMEOUT;
+}
+
+/*
+ * End a combined (write, repeated-start, read) transaction with a real STOP.
+ *
+ * AMD USB PD Target PG (57239) Fig.4 and the CYPD HPI read sequence are
+ *   S, W, cmd, Sr, R, data..., NA, P
+ * The iLLD default (and prv_PrepareMasterXfer) uses ADDRCFG.SOPE=0 for such
+ * transactions, so after the read packet the module parks in MASTER RESTART
+ * with SCL held low and never emits the P.  The next prv_PrepareMasterXfer
+ * then just stops the module (RUN=0), which releases the lines without a STOP
+ * condition.  iLLD's own way to finish is IfxI2c_releaseBus() (SETEND=1, wait
+ * for TX_END) - same thing here, but with a bounded wait.
+ *
+ * Returns I2C_OK, or the timeout status (bus aborted/reinitialised).
+ */
+static I2c_Status_t prv_EndWithStop(IfxI2c_I2c_Device *dev)
+{
+#if (I2C_STOP_AFTER_COMBINED_READ != 0)
+    Ifx_I2C *i2c = dev->i2c->i2c;
+    uint8 busIdx = prv_BusIdxFromDev(dev);
+
+    if (IfxI2c_getBusStatus(i2c) == IfxI2c_BusStatus_idle)
+    {
+        return I2C_OK;                      /* already released */
+    }
+
+    i2c->ENDDCTRL.B.SETEND = 1u;            /* master restart -> STOP -> listening */
+    if (prv_WaitTxEnd(i2c) == FALSE)
+    {
+        s_stopFail[busIdx & 1u]++;
+        return prv_Timeout(busIdx);
+    }
+    IfxI2c_clearProtocolInterruptSource(
+        i2c, IfxI2c_ProtocolInterruptSource_transmissionEnd);
+    s_stopSent[busIdx & 1u]++;
+#else
+    (void)dev;
+#endif
+    return I2C_OK;
 }
 
 /*
@@ -791,6 +847,10 @@ static I2c_Status_t prv_ReadReg16Impl(uint8 busIdx, uint8 addr7bit,
     }
 
     st = prv_Read2Bounded(&localDev, (volatile uint8 *)pBuf, (Ifx_SizeT)len);
+    if (st == I2C_OK)
+    {
+        st = prv_EndWithStop(&localDev);
+    }
     prv_UnlockBus(busIdx);
     return st;
 }
@@ -919,6 +979,10 @@ static I2c_Status_t prv_ReadCmd8Impl(uint8 busIdx, uint8 addr7bit,
         return st;
     }
     st = prv_Read2Bounded(&dev, (volatile uint8 *)pBuf, (Ifx_SizeT)len);
+    if (st == I2C_OK)
+    {
+        st = prv_EndWithStop(&dev);
+    }
     prv_UnlockBus(busIdx);
     return st;
 }

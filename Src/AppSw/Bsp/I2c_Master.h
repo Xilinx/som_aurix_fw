@@ -137,6 +137,10 @@ void I2cMaster_ResetStats(uint8 busIdx);
  * @param pTimeouts   acquires that gave up after the lock timeout (holder stuck)
  * @param pMaxWaitMs  longest time spent waiting for the lock (ms)
  */
+/* Number of STOP conditions sent to end combined (repeated-start) reads, and
+ * how many of those timed out. */
+void I2cMaster_GetStopStats(uint8 busIdx, uint32 *pSent, uint32 *pFailed);
+
 void I2cMaster_GetLockStats(uint8 busIdx, uint32 *pContended,
                             uint32 *pTimeouts, uint32 *pMaxWaitMs);
 
