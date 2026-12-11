@@ -652,7 +652,7 @@ static void prv_OnPgFault(const PwrRail_Cfg_t *rail, uint8 railIdx)
 
 /* Enable a rail group: assert group enable on first entry (assertEnable==TRUE),
  * then check each rail's individual PG. Returns FALSE on any PG timeout. */
-static boolean prv_RampGroup(const PwrRail_Cfg_t *rails, uint8 count)
+static boolean prv_RampGroup(const PwrRail_Cfg_t *rails, uint8 count, uint8 *pFailIdx)
 {
     /* Declare all locals at top of block (C89). */
     uint8 i;
@@ -674,6 +674,7 @@ static boolean prv_RampGroup(const PwrRail_Cfg_t *rails, uint8 count)
                                 &failIdx))
         {
             Debug_Printf("[PM] TIMEOUT: PG not asserted for %s\r\n", rails[i].name);
+            if (pFailIdx != NULL_PTR) { *pFailIdx = i; }  /* CR-1289306: the rail that timed out */
             return FALSE;
         }
     }
@@ -827,6 +828,7 @@ void PowerManager_RequestPowerOff(void)
 void PowerManager_Run(void)
 {
     boolean thermtripLocal;
+    uint8   rampFailIdx = 0u;   /* CR-1289306: which rail in a group timed out */
     prv_MirrorResetSignals();
     /* --- Atomic capture of ISR flag ---
      * Disable interrupts so that no ISR can set the flag between
@@ -973,20 +975,20 @@ void PowerManager_Run(void)
         /* ------------------------------------------------------------------ */
         /* Stage 0: 12V EFUSE */
         case PM_STATE_RAMP_ALW:
-            if (!prv_RampGroup(PM_RAILS_EFUSE, PM_RAIL_EFUSE_COUNT))
+            if (!prv_RampGroup(PM_RAILS_EFUSE, PM_RAIL_EFUSE_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_EFUSE[0], 0u);
+                prv_OnPgFault(&PM_RAILS_EFUSE[rampFailIdx], rampFailIdx);
                 break;
             }
 //          prv_SetState(PM_STATE_RAMP_S5);
             prv_SetState(PM_STATE_RAMP_VR3V3);
             break;
         case PM_STATE_RAMP_VR3V3:
-            if (!prv_RampGroup(PM_RAILS_VR3V3, PM_RAIL_VR3V3_COUNT))
+            if (!prv_RampGroup(PM_RAILS_VR3V3, PM_RAIL_VR3V3_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_VR3V3[0], 0u);
+                prv_OnPgFault(&PM_RAILS_VR3V3[rampFailIdx], rampFailIdx);
                 break;
             }
             Debug_Print("[PM] VR_APU_3V3 stable (standby rail).\r\n");
@@ -996,10 +998,10 @@ void PowerManager_Run(void)
         /* ------------------------------------------------------------------ */
         /* Stage 1: Group B — S5 rails (MISC, 1V2, 1V8 + 3V3 pre-check) */
         case PM_STATE_RAMP_S5:
-            if (!prv_RampGroup(PM_RAILS_GRP_B, PM_RAIL_GRP_B_COUNT))
+            if (!prv_RampGroup(PM_RAILS_GRP_B, PM_RAIL_GRP_B_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_GRP_B[0], 0u);
+                prv_OnPgFault(&PM_RAILS_GRP_B[rampFailIdx], rampFailIdx);
                 break;
             }
 
@@ -1047,10 +1049,10 @@ void PowerManager_Run(void)
                 prv_OnPgFault(NULL_PTR, 0u);
                 break;
             }
-            if (!prv_RampGroup(PM_RAILS_GRP_C, PM_RAIL_GRP_C_COUNT))
+            if (!prv_RampGroup(PM_RAILS_GRP_C, PM_RAIL_GRP_C_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_GRP_C[0], 0u);
+                prv_OnPgFault(&PM_RAILS_GRP_C[rampFailIdx], rampFailIdx);
                 break;
             }
 
@@ -1068,10 +1070,10 @@ void PowerManager_Run(void)
                 prv_OnPgFault(NULL_PTR, 0u);
                 break;
             }
-            if (!prv_RampGroup(PM_RAILS_GRP_D, PM_RAIL_GRP_D_COUNT))
+            if (!prv_RampGroup(PM_RAILS_GRP_D, PM_RAIL_GRP_D_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_GRP_D[0], 0u);
+                prv_OnPgFault(&PM_RAILS_GRP_D[rampFailIdx], rampFailIdx);
                 break;
             }
             if (s_coldBoot)

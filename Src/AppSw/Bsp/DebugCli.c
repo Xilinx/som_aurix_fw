@@ -213,7 +213,7 @@ static void prv_CmdHelp(void)
         "  version     Firmware version\r\n"
         "  help        This message\r\n"
         "  swap uart   Hand the shared UART to the x86 SoC until AURIX reset\r\n"
-        "  selftest    Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fwup] \r\n"
+        "  selftest    selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff]\r\n"
 #if (FAULT_INJECT_ENABLE == 1u)
         "  fault ss on|off  Inject TLF safe state (test build only)\r\n"
 #endif

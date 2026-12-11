@@ -726,8 +726,8 @@ uint32 SelfTest_Pm(void)
     Debug_Printf("[TEST:PM] Initial state: %u\r\n", (unsigned)state);
     if (state != PM_STATE_OFF)
     {
-        Debug_Print("[TEST:PM] WARN: not in OFF — skipping transition test\r\n");
-        return 0u;  /* Not a failure, just can't test safely */
+        Debug_Print("[TEST:PM] SKIP: not in OFF — cannot run transition test safely\r\n");
+        return SELFTEST_SKIP;  /* CR-1289305: skipped, not a pass */
     }
  
     /* Request power on — will fail at PG timeout since no APU */
@@ -788,11 +788,11 @@ uint32 SelfTest_Pm(void)
     }
     else
     {
-        Debug_Printf("[TEST:PM] WARN: state=%u — PG timeout didn't fire in 2s\r\n",
+        Debug_Printf("[TEST:PM] SKIP: state=%u — PG timeout didn't fire in 2s (inconclusive)\r\n",
                      (unsigned)state);
-        /* Not necessarily a failure — PM timing may need more iterations */
+        return SELFTEST_SKIP;  /* CR-1289305: inconclusive, not a pass */
     }
- 
+
     Debug_Printf("[TEST:PM] %s\r\n", prv_Result(err));
     return err;
 }
@@ -1815,7 +1815,7 @@ void SelfTest_CliDispatch(const char *args)
     else if (prv_StrEq(args, "fusa-live"))
         SelfTest_FusaLive();
     else if (prv_StrEq(args, "fusa-alert"))
-        SelfTest_FusaLive();
+        SelfTest_FusaAlert();
     else if (prv_StrEq(args, "fwup"))
         SelfTest_FwUpdate();
     else if (prv_StrEq(args, "updconf"))
@@ -1825,5 +1825,5 @@ void SelfTest_CliDispatch(const char *args)
     else if (prv_StrEq(args, "handoff"))
         SelfTest_UsbPdHandoff();
     else
-        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|handoff|fwup|fusa-alert|fusa-alive]\r\n");
+        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff]\r\n");
 }
