@@ -51,6 +51,31 @@
  *     header seal flag: a slot whose last valid record is SEALED ended
  *     cleanly; anything else did not.
  *
+ * Multicore (who writes what):
+ *   - Any core may call NvLog_Write.  It only stamps the event and
+ *     pushes it into that core's own ring in .ipc_shared (one producer
+ *     per ring, interrupts masked for the push).  A full ring drops the
+ *     event and counts it; producers never touch DFlash.
+ *   - One core drains the rings into DFlash (the "owner"): CPU0 from
+ *     boot, CPU2 after the nvlogOwner handshake (same 0-3 states as
+ *     uartOwner: CPU2 requests, CPU0 does a last drain, hands DFlash0
+ *     command ownership to CPU2 and acks, CPU2 owns).  Never two.
+ *   - The owner merges the rings oldest-timestamp first and assigns
+ *     seqNum and checksum.  It drains on a timer, when a ring is half
+ *     full, on a flush request, and within one loop of an ERROR/FATAL
+ *     event.
+ *   - NvLog_Flush / NvLog_SealSlot run inline on the owner; on any
+ *     other core they become requests.  A seal request drains events
+ *     stamped up to the request, then appends SEALED.
+ *   - If ERROR/FATAL events stay pending for 2 s and CPU2's heartbeat
+ *     is 2 s old, CPU0 writes them itself (fallback): it takes the
+ *     DFlash lock (breaking a stale one with Clear Status + Reset to
+ *     Read), finds the append position by scanning for the first blank
+ *     record, writes a bounded batch, and bumps fallbackSeq so CPU2
+ *     re-scans before its next write.
+ *   - HPD and thermal warning/clear events are rate limited per type;
+ *     the number suppressed is carried in data[3] of the next one.
+ *
  * The implementation does NOT migrate logs between slots.
  * Old slots are preserved until overwritten by rotation.
  */
@@ -73,6 +98,7 @@ typedef enum
     NVLOG_EVT_SHUTDOWN_FAULT    = 0x05u,    /* Fault-induced shutdown */
     NVLOG_EVT_SHUTDOWN_THERMAL  = 0x06u,    /* Thermal shutdown */
     NVLOG_EVT_SHUTDOWN_OPERATOR = 0x07u,    /* Operator-requested shutdown */
+    NVLOG_EVT_SESSION_START     = 0x08u,    /* Power-on after a sealed shutdown, same AURIX boot */
 
     NVLOG_EVT_STATE_CHANGE      = 0x10u,    /* PM state transition */
     NVLOG_EVT_RESET_COLD        = 0x11u,    /* Cold reset */
@@ -114,6 +140,7 @@ typedef enum
     NVLOG_EVT_FWUPDATE_FAIL     = 0x82u,    /* FW update failed */
     NVLOG_EVT_SWAP_TABLE_RESET  = 0x83u,    /* UCB_SWAP erased (user-confirmed); data = bank, 0x100/0x200 = COPY/ORIG fail */
 
+    NVLOG_EVT_LOG_DROPPED       = 0xFDu,    /* Ring overflow; data[0..3] = drops per core so far */
     NVLOG_EVT_SLOT_SEALED       = 0xFEu,    /* Slot sealed (last event in slot) */
     NVLOG_EVT_MARKER            = 0xFFu,    /* Placeholder / marker */
 } NvLog_EventType_t;
@@ -181,14 +208,35 @@ typedef struct
 /*  Configuration                                                     */
 /* ================================================================== */
 
-/** Number of events buffered in RAM before auto-flush */
-#ifndef NVLOG_RAM_BUF_COUNT
-#define NVLOG_RAM_BUF_COUNT         32u
+/** Events per core ring (power of two, 32 bytes each).  Must ride
+ *  through the longest owner stall: a DFlash erase (up to 0.5 s, 1.5 s
+ *  over-cycled) or a PFlash erase during OTA.  Final value = at least
+ *  2x the high-water mark measured under dual-port attach/detach, an
+ *  IRQ_HPD storm and an OTA (see NvLog_Stats_t.ringHighWater). */
+#ifndef NVLOG_RING_ENTRIES
+#define NVLOG_RING_ENTRIES          32u
 #endif
 
 /** Auto-flush interval (ms) — flushed from main loop */
 #ifndef NVLOG_FLUSH_INTERVAL_MS
 #define NVLOG_FLUSH_INTERVAL_MS     5000u
+#endif
+
+/** CPU0 fallback: urgent events pending this long AND CPU2 heartbeat
+ *  older than NVLOG_CPU2_STALE_MS. */
+#ifndef NVLOG_FALLBACK_DELAY_MS
+#define NVLOG_FALLBACK_DELAY_MS     2000u
+#endif
+#ifndef NVLOG_CPU2_STALE_MS
+#define NVLOG_CPU2_STALE_MS         2000u
+#endif
+
+/** Minimum spacing per event type for rate-limited sources. */
+#ifndef NVLOG_RATE_HPD_MS
+#define NVLOG_RATE_HPD_MS           1000u
+#endif
+#ifndef NVLOG_RATE_THERMAL_MS
+#define NVLOG_RATE_THERMAL_MS       10000u
 #endif
 
 #define SLOT_COUNT          DFLASH_CRASHLOG_NUM_SLOTS    /* 4 */
@@ -216,6 +264,9 @@ typedef enum
     NVLOG_ERR_FULL      = 2u,   /* Active slot is full */
     NVLOG_ERR_NOT_INIT  = 3u,
     NVLOG_ERR_PARAM     = 4u,
+    NVLOG_ERR_BUSY      = 5u,   /* DFlash busy/locked; nothing written, retry later */
+    NVLOG_ERR_TIMEOUT   = 6u,   /* seal request not acknowledged in time */
+    NVLOG_ERR_NOT_OWNER = 7u,   /* operation needs the NvLog owner core */
 } NvLog_Status_t;
 
 /* ================================================================== */
@@ -226,11 +277,21 @@ typedef struct
     uint8  activeSlot;          /**< Currently active slot (0-3) */
     uint32 bootCounter;         /**< Current boot counter */
     uint32 eventsInSlot;        /**< Events written to active slot this session */
-    uint32 eventsBuffered;      /**< Events in RAM buffer pending flush */
-    uint32 totalEventsLogged;   /**< Total events logged this session */
-    uint32 flushCount;          /**< Number of flush operations */
-    uint32 flushErrors;         /**< Number of failed flush attempts */
+    uint32 eventsBuffered;      /**< Events waiting in the core rings */
+    uint32 totalEventsLogged;   /**< Events accepted into the rings since EarlyInit */
+    uint32 flushCount;          /**< Number of drain passes */
+    uint32 flushErrors;         /**< Drain passes stopped by a DFlash error */
     uint8  lastEventType;       /**< Event type of the last event accepted (0 = none) */
+    uint8  owner;               /**< nvlogOwner handshake state (0-3) */
+    boolean degraded;           /**< DFlash driver saw a DMU timeout */
+    uint32 ringEntries;         /**< NVLOG_RING_ENTRIES */
+    uint32 ringDrops[4];        /**< Events lost to a full ring, per core */
+    uint32 ringHighWater[4];    /**< Highest ring occupancy seen, per core */
+    uint32 rateLimited;         /**< Events suppressed by the per-type rate limit */
+    uint32 writeDrops;          /**< Events dropped after repeated write failures */
+    uint32 slotFullDrops;       /**< Events dropped because the slot was full */
+    uint32 fallbackWrites;      /**< Events written by the CPU0 fallback */
+    uint32 fallbackSkips;       /**< Fallback passes that could not get the DMU */
 } NvLog_Stats_t;
 
 /** Result of scanning one slot. */
@@ -254,27 +315,38 @@ typedef enum
 /* ================================================================== */
 
 /**
- * @brief  Initialise the NV log system.
+ * @brief  Create the per-core rings (CPU0, from Ipc_Init).
+ *
+ * Runs before the other cores are released; after it NvLog_Write
+ * works on every core, even before NvLog_Init.
+ */
+void NvLog_EarlyInit(void);
+
+/**
+ * @brief  Initialise the NV log system (owner core only).
  *
  * Scans all 4 slot headers to find the active slot (highest boot
  * counter).  If no valid slot is found, erases slot 0 and starts
- * fresh.  Increments the boot counter and writes a BOOT event.
+ * fresh.  Increments the boot counter and queues a BOOT event.
  *
  * Must be called after DFlash_Init().
  */
 NvLog_Status_t NvLog_Init(void);
 
 /**
- * @brief  Log an event.
+ * @brief  Log an event (any core, any time after NvLog_EarlyInit).
  *
- * Appends to the RAM buffer.  If the buffer is full, triggers
- * an immediate flush.  Non-blocking in the common case.
+ * Stamps the event and pushes it into the calling core's ring.  Never
+ * touches DFlash.  ERROR/FATAL events ask the owner to drain within
+ * one loop.
  *
  * @param  eventType  Event type code.
  * @param  source     Source module.
  * @param  severity   Event severity.
- * @param  pData      Optional 16-byte payload (4× uint32).
+ * @param  pData      Optional 16-byte payload (4x uint32).
  *                    Pass NULL for events with no payload.
+ * @return NVLOG_OK (also when rate limited), NVLOG_ERR_FULL if the
+ *         ring was full and the event was dropped.
  */
 NvLog_Status_t NvLog_Write(uint8 eventType, uint8 source, uint8 severity,
                            const uint32 *pData);
@@ -286,32 +358,60 @@ NvLog_Status_t NvLog_WriteU32(uint8 eventType, uint8 source, uint8 severity,
                               uint32 value);
 
 /**
- * @brief  Flush buffered events to DFlash.
+ * @brief  Write pending events to DFlash.
  *
- * Called periodically from the main loop (every NVLOG_FLUSH_INTERVAL_MS).
- * Also called explicitly before shutdown or when the buffer is full.
+ * On the owner core this drains every ring now.  On any other core it
+ * only requests a drain (same as NvLog_RequestFlush).
  */
 NvLog_Status_t NvLog_Flush(void);
 
+/** @brief  Ask the owner to drain on its next pass (any core). */
+void NvLog_RequestFlush(void);
+
 /**
- * @brief  Periodic service — call from main loop.
+ * @brief  Periodic service — call from the CPU0 and CPU2 main loops.
  *
- * Handles auto-flush timing.  Non-blocking if no flush is due.
+ * Runs the nvlogOwner handshake.  On the owner it drains the rings
+ * when due and processes seal requests.  On CPU0 after the handoff it
+ * runs the fallback writer check.  Other cores: no-op.
  */
 void NvLog_Run(void);
+
+/** @brief  TRUE once CPU2 owns NvLog and DFlash0 (nvlogOwner == 3). */
+boolean NvLog_HandoffDone(void);
 
 /**
  * @brief  Seal the active slot.
  *
- * Flushes pending events and appends a SLOT_SEALED record.  On the
+ * Drains pending events and appends a SLOT_SEALED record.  On the
  * first seal of the slot it also programs the header seal fields.
  * Nothing is erased; later events of the same boot are appended after
- * the SEALED record.
+ * the SEALED record.  On a core that is not the owner this only
+ * queues the request (see NvLog_SealSlotWait).
  *
  * @param  shutdownType  The event type that triggered the seal
  *                       (e.g. NVLOG_EVT_SHUTDOWN_FAULT).
  */
 NvLog_Status_t NvLog_SealSlot(uint8 shutdownType);
+
+/**
+ * @brief  Queue a seal for the owner's next pass (any core, never
+ *         blocks, also on the owner).  Events stamped up to now are
+ *         written before the SEALED record.
+ */
+NvLog_Status_t NvLog_RequestSeal(uint8 shutdownType);
+
+/**
+ * @brief  Seal and wait until the owner has written it.
+ * @return NVLOG_ERR_TIMEOUT if not acknowledged within timeoutMs.
+ */
+NvLog_Status_t NvLog_SealSlotWait(uint8 shutdownType, uint32 timeoutMs);
+
+/**
+ * @brief  Log SESSION_START if a seal was requested since the calling
+ *         core last checked (power-on after a sealed shutdown).
+ */
+void NvLog_NoteSessionStart(void);
 
 /**
  * @brief  Read the valid events of a slot, oldest first.

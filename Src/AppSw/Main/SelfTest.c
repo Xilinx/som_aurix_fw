@@ -882,6 +882,10 @@ uint32 SelfTest_NvLogStress(void)
     {
         uint32 d[4] = { i, token, NVLOG_TEST_TAG, 0u };
         (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
+        if ((i % (NVLOG_RING_ENTRIES / 2u)) == ((NVLOG_RING_ENTRIES / 2u) - 1u))
+        {
+            (void)NvLog_Flush();        /* more markers than one ring holds */
+        }
     }
     (void)NvLog_Flush();
     Tlf35585_ServiceWdt();
@@ -910,6 +914,12 @@ uint32 SelfTest_NvLogStress(void)
     {
         err++;
         Debug_Print("    FAIL: slot didn't rotate\r\n");
+    }
+    if (after.ringDrops[2] != before.ringDrops[2])
+    {
+        err++;
+        Debug_Printf("    FAIL: %u events dropped from the CPU2 ring\r\n",
+                     (unsigned)(after.ringDrops[2] - before.ringDrops[2]));
     }
     err += prv_NvCheckSealedSlot(slotBefore, token, "after re-init");
 

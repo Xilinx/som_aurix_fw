@@ -7,6 +7,8 @@
 
 #include "NvLog.h"
 #include "DFlash.h"
+#include "Ipc.h"
+#include "IfxCpu.h"
 #include "Stm_Timer.h"
 #include "Uart_Debug.h"
 #include <string.h>
@@ -28,30 +30,118 @@
 #define NVLOG_VERDICT_CLEAN     1u
 #define NVLOG_VERDICT_EMPTY     2u
 
+#define NVLOG_NUM_CORES         4u
+#define RING_MASK               (NVLOG_RING_ENTRIES - 1u)
+#define NVLOG_SHARED_MAGIC      0x4E565348u     /* "NVSH" */
+
+/* nvlogOwner states (same pattern as uartOwner) */
+#define OWN_CPU0                0u
+#define OWN_CPU2_REQ            1u
+#define OWN_CPU0_RELEASED       2u
+#define OWN_CPU2                3u
+
+/* Events written per pass.  CPU0 also serves the TLF window, so it
+ * takes small batches (about 0.3-0.5 ms per event). */
+#define DRAIN_MAX_CPU0          16u
+#define DRAIN_MAX               (NVLOG_NUM_CORES * NVLOG_RING_ENTRIES)
+
+#ifndef NVLOG_FLUSH_RETRY_MAX
+#define NVLOG_FLUSH_RETRY_MAX   3u   /* positions tried per event before dropping it */
+#endif
+
+typedef char NvLog_AssertRingPow2[((NVLOG_RING_ENTRIES & RING_MASK) == 0u) ? 1 : -1];
+
 /* ================================================================== */
-/*  Driver state                                                      */
+/*  Shared state: per-core rings (.ipc_shared, non-cached, not zeroed) */
 /* ================================================================== */
 
-static boolean          s_initialised   = FALSE;
+/*
+ * Each field has exactly one writer:
+ *   producer core   head, drops, highWater, pushed, rateLimited,
+ *                   urgentSeq, flushSeq, sealSeq/Type/Ms, sessionSeals
+ *   consumer        tail, urgentAck, flushAck, sealAck
+ * The consumer is whichever core holds the DFlash lock while draining.
+ */
+typedef struct
+{
+    volatile uint32 head;
+    volatile uint32 tail;
+    volatile uint32 drops;
+    volatile uint32 highWater;
+    volatile uint32 pushed;
+    volatile uint32 rateLimited;
+    volatile uint32 urgentSeq;
+    volatile uint32 urgentAck;
+    volatile uint32 flushSeq;
+    volatile uint32 flushAck;
+    volatile uint32 sealSeq;
+    volatile uint32 sealType;
+    volatile uint32 sealMs;
+    volatile uint32 sealAck;
+    volatile uint32 sessionSeals;
+    volatile uint32 reportedDrops;
+    NvLog_Event_t   buf[NVLOG_RING_ENTRIES];
+} NvLog_Ring_t;
+
+typedef struct
+{
+    volatile uint32 magic;
+    volatile uint32 cpu2HbMs;        /* CPU2: last NvLog activity        */
+    volatile uint32 fallbackSeq;     /* CPU0 fallback: bumped per batch  */
+    volatile uint32 fallbackWrites;  /* CPU0 fallback                    */
+    volatile uint32 fallbackSkips;   /* CPU0 fallback                    */
+    volatile uint32 inlineSeals;     /* owner                            */
+    NvLog_Ring_t    ring[NVLOG_NUM_CORES];
+} NvLog_Shared_t;
+
+static NvLog_Shared_t g_nvShared __attribute__((section(".ipc_shared")));
+
+/* ================================================================== */
+/*  Consumer state (touched only while holding the DFlash lock, or by  */
+/*  the owner during Init)                                            */
+/* ================================================================== */
+
+static volatile boolean s_initialised   = FALSE;
 static uint8            s_activeSlot    = 0u;
 static uint32           s_bootCounter   = 0u;
 static uint32           s_eventsInSlot  = 0u;   /* Record positions used in active slot */
 static uint8            s_seqNum        = 0u;
 static boolean          s_hdrSealed     = FALSE; /* header seal pages programmed */
+static uint32           s_seenFallback  = 0u;   /* fallbackSeq the owner last re-scanned at */
 
-/* RAM event buffer (ring) */
-static NvLog_Event_t    s_ramBuf[NVLOG_RAM_BUF_COUNT];
-static uint32           s_ramHead       = 0u;   /* Next write position */
-static uint32           s_ramCount      = 0u;   /* Events in buffer */
-
-/* Flush timing */
 static uint32           s_lastFlushMs   = 0u;
-
-/* Statistics */
-static uint32           s_totalLogged   = 0u;
 static uint32           s_flushCount    = 0u;
 static uint32           s_flushErrors   = 0u;
+static uint32           s_writeDrops    = 0u;
+static uint32           s_slotFullDrops = 0u;
 static volatile uint8   s_lastEvtType   = 0u;
+
+/* CPU0 fallback timer */
+static boolean          s_fbArmed       = FALSE;
+static uint32           s_fbSinceMs     = 0u;
+
+/* ================================================================== */
+/*  Rate limit (per event type; each type has a single producer core)  */
+/* ================================================================== */
+typedef struct
+{
+    uint8  type;
+    uint32 minMs;
+} NvLog_RateCfg_t;
+
+static const NvLog_RateCfg_t s_rateCfg[] =
+{
+    { NVLOG_EVT_USBPD_HPD,         NVLOG_RATE_HPD_MS     },
+    { NVLOG_EVT_THERMAL_WARN,      NVLOG_RATE_THERMAL_MS },
+    { NVLOG_EVT_THERMAL_CLEAR,     NVLOG_RATE_THERMAL_MS },
+    { NVLOG_EVT_THERMAL_APML_FAIL, NVLOG_RATE_THERMAL_MS },
+};
+#define RATE_COUNT  (sizeof(s_rateCfg) / sizeof(s_rateCfg[0]))
+
+static boolean s_rateArmed[RATE_COUNT];
+static uint32  s_rateLastMs[RATE_COUNT];
+static uint32  s_rateSuppressed[RATE_COUNT];
+
 /* ================================================================== */
 /*  Private helpers                                                   */
 /* ================================================================== */
@@ -77,6 +167,15 @@ static uint32 prv_Checksum(const NvLog_Event_t *pEvt)
             sum ^= w[i];
     }
     return sum;
+}
+
+static void prv_CopyEvent(volatile uint32 *dst, const volatile uint32 *src)
+{
+    uint32 i;
+    for (i = 0u; i < (sizeof(NvLog_Event_t) / 4u); i++)
+    {
+        dst[i] = src[i];
+    }
 }
 
 /** Read a slot header from DFlash. */
@@ -135,36 +234,6 @@ static NvLog_Status_t prv_EraseSlot(uint8 slotIdx)
     return (ds == DFLASH_OK) ? NVLOG_OK : NVLOG_ERR_DFLASH;
 }
 
-
-/** Build an event record from parameters. */
-static void prv_BuildEvent(NvLog_Event_t *pEvt, uint8 eventType, uint8 source,
-                           uint8 severity, const uint32 *pData)
-{
-    pEvt->timestamp = Stm_GetTimeMs();
-    pEvt->eventType = eventType;
-    pEvt->severity  = severity;
-    pEvt->source    = source;
-    pEvt->seqNum    = s_seqNum++;
-
-    if (pData != NULL_PTR)
-    {
-        pEvt->data[0] = pData[0];
-        pEvt->data[1] = pData[1];
-        pEvt->data[2] = pData[2];
-        pEvt->data[3] = pData[3];
-    }
-    else
-    {
-        pEvt->data[0] = 0u;
-        pEvt->data[1] = 0u;
-        pEvt->data[2] = 0u;
-        pEvt->data[3] = 0u;
-    }
-
-    pEvt->reserved = 0u;
-    pEvt->checksum = prv_Checksum(pEvt);
-}
-
 /** Get event type name for debug printing. */
 static const char *prv_EventName(uint8 evt)
 {
@@ -177,6 +246,7 @@ static const char *prv_EventName(uint8 evt)
         case NVLOG_EVT_SHUTDOWN_FAULT:    return "SHUT_FAULT";
         case NVLOG_EVT_SHUTDOWN_THERMAL:  return "SHUT_THERM";
         case NVLOG_EVT_SHUTDOWN_OPERATOR: return "SHUT_OPER";
+        case NVLOG_EVT_SESSION_START:     return "SESSION";
         case NVLOG_EVT_STATE_CHANGE:      return "STATE";
         case NVLOG_EVT_RESET_COLD:        return "RST_COLD";
         case NVLOG_EVT_RESET_WARM:        return "RST_WARM";
@@ -209,6 +279,7 @@ static const char *prv_EventName(uint8 evt)
         case NVLOG_EVT_FWUPDATE_OK:       return "FWUP_OK";
         case NVLOG_EVT_FWUPDATE_FAIL:     return "FWUP_FAIL";
         case NVLOG_EVT_SWAP_TABLE_RESET:  return "SWAP_RESET";
+        case NVLOG_EVT_LOG_DROPPED:       return "LOG_DROPPED";
         case NVLOG_EVT_SLOT_SEALED:       return "SEALED";
         case NVLOG_EVT_MARKER:            return "MARKER";
         default:                          return "UNKNOWN";
@@ -280,9 +351,16 @@ static const char *prv_Verdict(const NvLog_SlotScan_t *pScan)
     return (pScan->lastType == NVLOG_EVT_SLOT_SEALED) ? "CLEAN" : "UNCLEAN";
 }
 
+/**
+ * Write one record at the append position.
+ * NVLOG_ERR_BUSY: nothing was issued, position unchanged.
+ * NVLOG_ERR_DFLASH: the position may be partly programmed and is
+ * skipped; the next attempt goes to the following position.
+ */
 static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
 {
     uint32 addr;
+    DFlash_Status_t ds;
 
     if (s_eventsInSlot >= NVLOG_EVENTS_PER_SLOT)
         return NVLOG_ERR_FULL;
@@ -290,15 +368,16 @@ static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
     addr = prv_SlotAddr(s_activeSlot) + NVLOG_HEADER_SIZE
          + (s_eventsInSlot * (uint32)sizeof(NvLog_Event_t));
 
-    if (DFlash_Write(addr, evt, sizeof(NvLog_Event_t)) != DFLASH_OK)
+    ds = DFlash_Write(addr, evt, sizeof(NvLog_Event_t));
+    if ((ds == DFLASH_ERR_BUSY) || (ds == DFLASH_ERR_OWNER))
     {
-        uint32 peek[2];
-        DFlash_Read(addr, peek, 8u);
-        Debug_Printf("[NVLOG] wr fail: slot=%u n=%u addr=%08X flash=%08X %08X\r\n",
-                     (unsigned)s_activeSlot, (unsigned)s_eventsInSlot,
-                     (unsigned)addr, (unsigned)peek[0], (unsigned)peek[1]);
-        /* The record may be partly programmed: skip it, the retry goes
-         * to the next position.  Readers report it as corrupt. */
+        return NVLOG_ERR_BUSY;
+    }
+    if (ds != DFLASH_OK)
+    {
+        Debug_Printf("[NVLOG] wr fail %u: slot=%u n=%u errsr=%02X\r\n",
+                     (unsigned)ds, (unsigned)s_activeSlot,
+                     (unsigned)s_eventsInSlot, (unsigned)DFlash_GetLastErrsr());
         s_eventsInSlot++;
         return NVLOG_ERR_DFLASH;
     }
@@ -307,9 +386,447 @@ static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
     return NVLOG_OK;
 }
 
+/** Assign seqNum and checksum, then write, moving on after a failed position. */
+static NvLog_Status_t prv_Commit(NvLog_Event_t *pEvt)
+{
+    NvLog_Status_t st = NVLOG_ERR_DFLASH;
+    uint32 tries;
+
+    pEvt->seqNum   = s_seqNum;
+    pEvt->reserved = 0u;
+    pEvt->checksum = prv_Checksum(pEvt);
+
+    for (tries = 0u; tries < NVLOG_FLUSH_RETRY_MAX; tries++)
+    {
+        st = prv_WriteEventToDFlash(pEvt);
+        if (st != NVLOG_ERR_DFLASH) break;
+    }
+    if (st == NVLOG_OK)
+    {
+        s_seqNum++;
+    }
+    return st;
+}
+
+static void prv_Heartbeat(void)
+{
+    if (IfxCpu_getCoreIndex() == 2u)
+    {
+        g_nvShared.cpu2HbMs = Stm_GetTimeMs();
+    }
+}
+
+/** Oldest pending event across all rings (optionally stamped <= upToMs). */
+static boolean prv_PeekOldest(uint32 *pCore, uint32 *pTail, NvLog_Event_t *pEvt,
+                              boolean useLimit, uint32 upToMs)
+{
+    boolean found = FALSE;
+    uint32 bestTs = 0u;
+    uint32 c;
+
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        NvLog_Ring_t *r = &g_nvShared.ring[c];
+        uint32 tail = r->tail;
+        uint32 ts;
+
+        if (tail == r->head) continue;
+        ts = r->buf[tail & RING_MASK].timestamp;
+        if (useLimit && ((sint32)(ts - upToMs) > 0)) continue;
+        if (!found || ((sint32)(ts - bestTs) < 0))
+        {
+            found   = TRUE;
+            bestTs  = ts;
+            *pCore  = c;
+            *pTail  = tail;
+        }
+    }
+    if (found)
+    {
+        prv_CopyEvent((volatile uint32 *)pEvt,
+                      (const volatile uint32 *)&g_nvShared.ring[*pCore].buf[*pTail & RING_MASK]);
+    }
+    return found;
+}
+
+typedef enum
+{
+    DRAIN_EMPTY,    /* nothing (eligible) left        */
+    DRAIN_LIMIT,    /* batch limit reached            */
+    DRAIN_STALLED,  /* DMU busy/locked, events remain */
+} NvLog_Drain_t;
+
+/** Consumer only (DFlash lock held). */
+static NvLog_Drain_t prv_Drain(uint32 maxEvents, boolean useLimit, uint32 upToMs,
+                               uint32 *pWritten)
+{
+    uint32 n;
+
+    for (n = 0u; n < maxEvents; n++)
+    {
+        NvLog_Event_t evt;
+        uint32 core = 0u;
+        uint32 tail = 0u;
+        NvLog_Status_t st;
+
+        if (!prv_PeekOldest(&core, &tail, &evt, useLimit, upToMs))
+        {
+            return DRAIN_EMPTY;
+        }
+
+        st = prv_Commit(&evt);
+        if (st == NVLOG_ERR_BUSY)
+        {
+            s_flushErrors++;
+            return DRAIN_STALLED;
+        }
+        if (st == NVLOG_OK)
+        {
+            if (pWritten != NULL_PTR) (*pWritten)++;
+        }
+        else if (st == NVLOG_ERR_FULL)
+        {
+            s_slotFullDrops++;
+        }
+        else
+        {
+            s_writeDrops++;
+            s_flushErrors++;
+        }
+        g_nvShared.ring[core].tail = tail + 1u;
+        prv_Heartbeat();
+    }
+    return DRAIN_LIMIT;
+}
+
+/** Consumer only: log ring overflow counts once draining works again. */
+static void prv_ReportDrops(void)
+{
+    uint32 data[4];
+    uint32 total = 0u;
+    boolean changed = FALSE;
+    uint32 c;
+
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        data[c] = g_nvShared.ring[c].drops;
+        total  += data[c];
+        if (data[c] != g_nvShared.ring[c].reportedDrops) changed = TRUE;
+    }
+    if (!changed) return;
+
+    {
+        NvLog_Event_t evt;
+        evt.timestamp = Stm_GetTimeMs();
+        evt.eventType = NVLOG_EVT_LOG_DROPPED;
+        evt.severity  = NVLOG_SEV_WARNING;
+        evt.source    = NVLOG_SRC_SYSTEM;
+        evt.data[0]   = data[0];
+        evt.data[1]   = data[1];
+        evt.data[2]   = data[2];
+        evt.data[3]   = data[3];
+        if (prv_Commit(&evt) == NVLOG_OK)
+        {
+            for (c = 0u; c < NVLOG_NUM_CORES; c++)
+            {
+                g_nvShared.ring[c].reportedDrops = data[c];
+            }
+            Debug_Printf("[NVLOG] %u events lost to full rings so far\r\n", (unsigned)total);
+        }
+    }
+}
+
+/** Re-derive the append position from flash (after a fallback batch). */
+static void prv_Rescan(void)
+{
+    NvLog_SlotScan_t scan;
+    prv_Scan(s_activeSlot, &scan);
+    s_eventsInSlot = scan.used;
+    s_seenFallback = g_nvShared.fallbackSeq;
+}
+
+/** Consumer only: drain up to sealMs, then append SEALED and seal the header. */
+static NvLog_Status_t prv_SealLocked(uint8 shutdownType, boolean useLimit, uint32 sealMs)
+{
+    NvLog_Status_t status;
+    uint32 nowMs;
+
+    while (prv_Drain(DRAIN_MAX, useLimit, sealMs, NULL_PTR) == DRAIN_LIMIT) { }
+    nowMs = Stm_GetTimeMs();
+
+    /* SEALED record: data = shutdown type, positions used before it */
+    {
+        NvLog_Event_t evt;
+        evt.timestamp = useLimit ? sealMs : nowMs;
+        evt.eventType = NVLOG_EVT_SLOT_SEALED;
+        evt.severity  = NVLOG_SEV_INFO;
+        evt.source    = NVLOG_SRC_SYSTEM;
+        evt.data[0]   = (uint32)shutdownType;
+        evt.data[1]   = s_eventsInSlot;
+        evt.data[2]   = 0u;
+        evt.data[3]   = 0u;
+        status = prv_Commit(&evt);
+    }
+
+    if (prv_WriteHeaderSeal(shutdownType, nowMs) != NVLOG_OK)
+    {
+        status = NVLOG_ERR_DFLASH;
+    }
+
+    Debug_Printf("[NVLOG] Slot %u sealed (%u records)%s\r\n",
+                 (unsigned)s_activeSlot, (unsigned)s_eventsInSlot,
+                 (status == NVLOG_OK) ? "" : " - write error");
+    return status;
+}
+
+/** Consumer only: process queued seal requests in order of request time. */
+static void prv_ServiceSealRequests(void)
+{
+    for (;;)
+    {
+        uint32 best = NVLOG_NUM_CORES;
+        uint32 c;
+
+        for (c = 0u; c < NVLOG_NUM_CORES; c++)
+        {
+            NvLog_Ring_t *r = &g_nvShared.ring[c];
+            if (r->sealSeq == r->sealAck) continue;
+            if ((best == NVLOG_NUM_CORES)
+                || ((sint32)(r->sealMs - g_nvShared.ring[best].sealMs) < 0))
+            {
+                best = c;
+            }
+        }
+        if (best == NVLOG_NUM_CORES) return;
+
+        {
+            NvLog_Ring_t *r = &g_nvShared.ring[best];
+            uint32 seq = r->sealSeq;
+            __dsync();
+            (void)prv_SealLocked((uint8)r->sealType, TRUE, r->sealMs);
+            r->sealAck = seq;
+        }
+    }
+}
+
+static boolean prv_AnyPending(void)
+{
+    uint32 c;
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        if (g_nvShared.ring[c].head != g_nvShared.ring[c].tail) return TRUE;
+    }
+    return FALSE;
+}
+
+static boolean prv_UrgentPending(void)
+{
+    uint32 c;
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        NvLog_Ring_t *r = &g_nvShared.ring[c];
+        if ((r->urgentSeq != r->urgentAck) || (r->sealSeq != r->sealAck)) return TRUE;
+    }
+    return FALSE;
+}
+
+/**
+ * One consumer pass: seal requests, then a batch of events.  Requests
+ * seen before the pass are acknowledged only if the rings emptied.
+ */
+static uint32 prv_ConsumerPass(uint32 maxEvents)
+{
+    uint32 urgentSnap[NVLOG_NUM_CORES];
+    uint32 flushSnap[NVLOG_NUM_CORES];
+    uint32 written = 0u;
+    uint32 c;
+
+    if (g_nvShared.fallbackSeq != s_seenFallback)
+    {
+        prv_Rescan();
+    }
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        urgentSnap[c] = g_nvShared.ring[c].urgentSeq;
+        flushSnap[c]  = g_nvShared.ring[c].flushSeq;
+    }
+    __dsync();
+
+    prv_ServiceSealRequests();
+    if (prv_Drain(maxEvents, FALSE, 0u, &written) == DRAIN_EMPTY)
+    {
+        for (c = 0u; c < NVLOG_NUM_CORES; c++)
+        {
+            g_nvShared.ring[c].urgentAck = urgentSnap[c];
+            g_nvShared.ring[c].flushAck  = flushSnap[c];
+        }
+    }
+    prv_ReportDrops();
+
+    s_flushCount++;
+    s_lastFlushMs = Stm_GetTimeMs();
+    return written;
+}
+
+static boolean prv_IsOwner(void)
+{
+    uint32 core = IfxCpu_getCoreIndex();
+    uint32 own  = g_ipcShared.nvlogOwner;
+
+    if (core == 0u) return (own == OWN_CPU0) || (own == OWN_CPU2_REQ);
+    if (core == 2u) return (own == OWN_CPU2);
+    return FALSE;
+}
+
+/** Owner: drain when something asks for it or the timer runs out. */
+static void prv_OwnerService(void)
+{
+    uint32 nowMs = Stm_GetTimeMs();
+    boolean due  = FALSE;
+    uint32 c;
+
+    if (!s_initialised) return;
+
+    if (g_nvShared.fallbackSeq != s_seenFallback) due = TRUE;
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        NvLog_Ring_t *r = &g_nvShared.ring[c];
+        if ((r->urgentSeq != r->urgentAck) || (r->flushSeq != r->flushAck)
+            || (r->sealSeq != r->sealAck)
+            || ((r->head - r->tail) >= (NVLOG_RING_ENTRIES / 2u)))
+        {
+            due = TRUE;
+        }
+    }
+    if (!due && ((nowMs - s_lastFlushMs) >= NVLOG_FLUSH_INTERVAL_MS))
+    {
+        if (prv_AnyPending()) due = TRUE;
+        else                  s_lastFlushMs = nowMs;
+    }
+    if (!due) return;
+
+    if (!DFlash_TryLock()) return;      /* CPU0 fallback is writing */
+    (void)prv_ConsumerPass((IfxCpu_getCoreIndex() == 0u) ? DRAIN_MAX_CPU0 : DRAIN_MAX);
+    DFlash_Unlock();
+}
+
+/** CPU0, nvlogOwner == 1: last drain, hand DFlash0 to CPU2, ack. */
+static void prv_Release(void)
+{
+    if (s_initialised && DFlash_TryLock())
+    {
+        (void)prv_ConsumerPass(DRAIN_MAX_CPU0);
+        DFlash_Unlock();
+    }
+    DFlash_SetOwner(2u);
+    g_nvShared.cpu2HbMs = Stm_GetTimeMs();
+    __dsync();
+    g_ipcShared.nvlogOwner = OWN_CPU0_RELEASED;
+    __dsync();
+}
+
+/** CPU0 after the handoff: write urgent events if CPU2 has stopped. */
+static void prv_FallbackService(void)
+{
+    uint32 nowMs = Stm_GetTimeMs();
+    uint32 written;
+
+    if (!s_initialised || !prv_UrgentPending())
+    {
+        s_fbArmed = FALSE;
+        return;
+    }
+    if (!s_fbArmed)
+    {
+        s_fbArmed   = TRUE;
+        s_fbSinceMs = nowMs;
+        return;
+    }
+    if ((nowMs - s_fbSinceMs) < NVLOG_FALLBACK_DELAY_MS) return;
+    if ((nowMs - g_nvShared.cpu2HbMs) <= NVLOG_CPU2_STALE_MS) return;
+
+    s_fbSinceMs = nowMs;    /* at most one batch per delay period */
+
+    if (!DFlash_TryLock() && !DFlash_BreakLock())
+    {
+        g_nvShared.fallbackSkips++;
+        return;
+    }
+
+    prv_Rescan();
+    written = prv_ConsumerPass(DRAIN_MAX_CPU0);
+    g_nvShared.fallbackWrites += written;
+    g_nvShared.fallbackSeq++;
+    s_seenFallback = g_nvShared.fallbackSeq;
+    __dsync();
+    DFlash_Unlock();
+
+    Debug_Printf("[NVLOG] CPU2 stalled: CPU0 wrote %u events\r\n", (unsigned)written);
+}
+
+/** Producer: TRUE if this event is suppressed by its type's rate limit. */
+static boolean prv_RateLimited(NvLog_Event_t *pEvt)
+{
+    uint32 i;
+
+    for (i = 0u; i < RATE_COUNT; i++)
+    {
+        if (s_rateCfg[i].type != pEvt->eventType) continue;
+
+        if (s_rateArmed[i] && ((pEvt->timestamp - s_rateLastMs[i]) < s_rateCfg[i].minMs))
+        {
+            s_rateSuppressed[i]++;
+            return TRUE;
+        }
+        s_rateArmed[i]  = TRUE;
+        s_rateLastMs[i] = pEvt->timestamp;
+        if (s_rateSuppressed[i] != 0u)
+        {
+            pEvt->data[3]       = s_rateSuppressed[i];
+            s_rateSuppressed[i] = 0u;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
+/** Producer: push into the calling core's ring. */
+static boolean prv_Push(NvLog_Ring_t *r, const NvLog_Event_t *pEvt)
+{
+    boolean ie = IfxCpu_disableInterrupts();
+    uint32 head = r->head;
+    uint32 used = head - r->tail;
+    boolean ok  = FALSE;
+
+    if (used >= NVLOG_RING_ENTRIES)
+    {
+        r->drops++;
+    }
+    else
+    {
+        prv_CopyEvent((volatile uint32 *)&r->buf[head & RING_MASK],
+                      (const volatile uint32 *)pEvt);
+        __dsync();
+        r->head = head + 1u;
+        r->pushed++;
+        if ((used + 1u) > r->highWater) r->highWater = used + 1u;
+        ok = TRUE;
+    }
+    IfxCpu_restoreInterrupts(ie);
+    return ok;
+}
+
 /* ================================================================== */
 /*  Public API                                                        */
 /* ================================================================== */
+
+void NvLog_EarlyInit(void)
+{
+    memset((void *)&g_nvShared, 0, sizeof(g_nvShared));
+    __dsync();
+    g_nvShared.magic = NVLOG_SHARED_MAGIC;
+    __dsync();
+}
 
 NvLog_Status_t NvLog_Init(void)
 {
@@ -319,6 +836,13 @@ NvLog_Status_t NvLog_Init(void)
     boolean foundValid = FALSE;
     uint8  i;
     uint32 bootData[4] = { 0u, NVLOG_PREV_NONE, NVLOG_VERDICT_EMPTY, 0u };
+
+    if (!prv_IsOwner()) return NVLOG_ERR_NOT_OWNER;
+    if (!DFlash_TryLock()) return NVLOG_ERR_BUSY;
+
+    /* On a re-init (self-test) events still in the rings go to the new
+     * slot, so a slot sealed just before stays sealed. */
+    s_initialised = FALSE;
 
     Debug_Print("[NVLOG] Init: scanning slots...\r\n");
 
@@ -382,25 +906,27 @@ NvLog_Status_t NvLog_Init(void)
     if (prv_EraseSlot(s_activeSlot) != NVLOG_OK)
     {
         Debug_Print("[NVLOG] ERROR: failed to erase active slot\r\n");
+        DFlash_Unlock();
         return NVLOG_ERR_DFLASH;
     }
     if (prv_WriteHeaderBoot(s_activeSlot, s_bootCounter) != NVLOG_OK)
     {
         Debug_Print("[NVLOG] ERROR: failed to write slot header\r\n");
+        DFlash_Unlock();
         return NVLOG_ERR_DFLASH;
     }
 
-    s_eventsInSlot = 0u;
-    s_hdrSealed    = FALSE;
-    s_ramHead      = 0u;
-    s_ramCount     = 0u;
-    s_seqNum       = 0u;
-    s_totalLogged  = 0u;
-    s_flushCount   = 0u;
-    s_flushErrors  = 0u;
-    s_lastEvtType  = 0u;
-    s_lastFlushMs  = Stm_GetTimeMs();
-    s_initialised  = TRUE;
+    s_eventsInSlot  = 0u;
+    s_hdrSealed     = FALSE;
+    s_seqNum        = 0u;
+    s_flushCount    = 0u;
+    s_flushErrors   = 0u;
+    s_writeDrops    = 0u;
+    s_slotFullDrops = 0u;
+    s_seenFallback  = g_nvShared.fallbackSeq;
+    s_lastFlushMs   = Stm_GetTimeMs();
+    s_initialised   = TRUE;
+    DFlash_Unlock();
 
     Debug_Printf("[NVLOG] Active: slot %u, boot #%u\r\n",
                  (unsigned)s_activeSlot, (unsigned)s_bootCounter);
@@ -416,43 +942,41 @@ NvLog_Status_t NvLog_Write(uint8 eventType, uint8 source, uint8 severity,
                            const uint32 *pData)
 {
     NvLog_Event_t evt;
+    uint32 core = IfxCpu_getCoreIndex();
+    NvLog_Ring_t *r;
 
-    if (!s_initialised) return NVLOG_ERR_NOT_INIT;
+    if (g_nvShared.magic != NVLOG_SHARED_MAGIC) return NVLOG_ERR_NOT_INIT;
+    if (core >= NVLOG_NUM_CORES) return NVLOG_ERR_PARAM;
+    r = &g_nvShared.ring[core];
 
-    prv_BuildEvent(&evt, eventType, source, severity, pData);
+    evt.timestamp = Stm_GetTimeMs();
+    evt.eventType = eventType;
+    evt.severity  = severity;
+    evt.source    = source;
+    evt.seqNum    = 0u;                 /* assigned when written */
+    evt.data[0]   = (pData != NULL_PTR) ? pData[0] : 0u;
+    evt.data[1]   = (pData != NULL_PTR) ? pData[1] : 0u;
+    evt.data[2]   = (pData != NULL_PTR) ? pData[2] : 0u;
+    evt.data[3]   = (pData != NULL_PTR) ? pData[3] : 0u;
+    evt.checksum  = 0u;
+    evt.reserved  = 0u;
 
-    if (s_ramCount < NVLOG_RAM_BUF_COUNT)
+    if (prv_RateLimited(&evt))
     {
-        s_ramBuf[s_ramHead] = evt;
-        s_ramHead = (s_ramHead + 1u) % NVLOG_RAM_BUF_COUNT;
-        s_ramCount++;
-        s_totalLogged++;
+        r->rateLimited++;
+        return NVLOG_OK;
     }
-    else
+    if (!prv_Push(r, &evt))
     {
-        /* Buffer full — flush immediately, then retry */
-        NvLog_Flush();
-        if (s_ramCount < NVLOG_RAM_BUF_COUNT)
-        {
-            s_ramBuf[s_ramHead] = evt;
-            s_ramHead = (s_ramHead + 1u) % NVLOG_RAM_BUF_COUNT;
-            s_ramCount++;
-            s_totalLogged++;
-        }
-        else
-        {
-            /* Still full after flush — slot is full */
-            return NVLOG_ERR_FULL;
-        }
+        return NVLOG_ERR_FULL;
     }
 
     s_lastEvtType = eventType;
-
     if (severity >= NVLOG_SEV_ERROR)
     {
-        (void)NvLog_Flush();
+        __dsync();
+        r->urgentSeq++;
     }
-
     return NVLOG_OK;
 }
 
@@ -462,148 +986,151 @@ NvLog_Status_t NvLog_WriteU32(uint8 eventType, uint8 source, uint8 severity,
     uint32 data[4] = { value, 0u, 0u, 0u };
     return NvLog_Write(eventType, source, severity, data);
 }
-#ifndef NVLOG_FLUSH_RETRY_MAX
-#define NVLOG_FLUSH_RETRY_MAX   3u   /* attempts per event before dropping it */
-#endif
+
+void NvLog_RequestFlush(void)
+{
+    uint32 core = IfxCpu_getCoreIndex();
+    if ((g_nvShared.magic != NVLOG_SHARED_MAGIC) || (core >= NVLOG_NUM_CORES)) return;
+    __dsync();
+    g_nvShared.ring[core].flushSeq++;
+}
 
 NvLog_Status_t NvLog_Flush(void)
 {
-    uint32 tail;
-    uint32 count;
-    uint32 i;
-    uint32 written = 0u;
-    NvLog_Status_t status = NVLOG_OK;
+    NvLog_Drain_t res;
 
-    static uint32 s_retryCount = 0u;   /* consecutive failures on the same
-                                        * oldest event across Flush calls  */
-
+    if (!prv_IsOwner())
+    {
+        NvLog_RequestFlush();
+        return NVLOG_OK;
+    }
     if (!s_initialised) return NVLOG_ERR_NOT_INIT;
-    if (s_ramCount == 0u) return NVLOG_OK;
+    if (!DFlash_TryLock()) return NVLOG_ERR_BUSY;
 
-    count = s_ramCount;
-
-    /* Oldest pending event position (head is next-free, so oldest is
-     * head - count, modulo buffer size) */
-    if (s_ramHead >= count)
-        tail = s_ramHead - count;
-    else
-        tail = NVLOG_RAM_BUF_COUNT - (count - s_ramHead);
-
-    for (i = 0u; i < count; i++)
+    do
     {
-        uint32 idx = (tail + i) % NVLOG_RAM_BUF_COUNT;
-
-        status = prv_WriteEventToDFlash(&s_ramBuf[idx]);
-        if (status != NVLOG_OK)
-        {
-            s_flushErrors++;
-            Debug_Printf("[NVLOG] Flush error at event %u: %u\r\n",
-                         (unsigned)i, (unsigned)status);
-            break;
-        }
-        written++;
-    }
-
-    /* ---- Book-keeping: keep what didn't make it to flash ---- */
-
-    if (status == NVLOG_ERR_FULL)
-    {
-        /* Slot exhausted: nothing pending can ever be written this
-         * power cycle. Dropping is a decision, made visibly. */
-        Debug_Printf("[NVLOG] slot full, dropping %u pending events\r\n",
-                     (unsigned)(count - written));
-        s_ramCount   = 0u;
-        s_ramHead    = 0u;
-        s_retryCount = 0u;
-    }
-    else if (status != NVLOG_OK)
-    {
-        /* Write error: retain the failed event and everything after it;
-         * the retry lands on the next record position. */
-        s_ramCount -= written;              /* survivors stay; head unchanged,
-                                             * so tail recomputes correctly
-                                             * next call                     */
-        if (written == 0u)
-        {
-            /* No progress at all — same oldest event failing repeatedly */
-            s_retryCount++;
-            if (s_retryCount >= NVLOG_FLUSH_RETRY_MAX)
-            {
-                Debug_Printf("[NVLOG] dropping unwritable event after %u tries\r\n",
-                             (unsigned)s_retryCount);
-                s_ramCount--;               /* skip the poisoned oldest event */
-                s_retryCount = 0u;
-            }
-        }
-        else
-        {
-            s_retryCount = 0u;              /* progress was made — reset */
-        }
-    }
-    else
-    {
-        /* Clean flush */
-        s_ramCount   = 0u;
-        s_ramHead    = 0u;
-        s_retryCount = 0u;
-    }
-
+        res = prv_Drain(DRAIN_MAX, FALSE, 0u, NULL_PTR);
+    } while (res == DRAIN_LIMIT);
+    prv_ReportDrops();
     s_flushCount++;
     s_lastFlushMs = Stm_GetTimeMs();
+    DFlash_Unlock();
 
-    return status;
+    return (res == DRAIN_EMPTY) ? NVLOG_OK : NVLOG_ERR_BUSY;
 }
 
 void NvLog_Run(void)
 {
-    if (!s_initialised) return;
+    uint32 core = IfxCpu_getCoreIndex();
+    uint32 own  = g_ipcShared.nvlogOwner;
 
-    if ((Stm_GetTimeMs() - s_lastFlushMs) >= NVLOG_FLUSH_INTERVAL_MS)
+    if (core == 2u)
     {
-        if (s_ramCount > 0u)
+        g_nvShared.cpu2HbMs = Stm_GetTimeMs();
+        if (own == OWN_CPU0)
         {
-            NvLog_Flush();
+            g_ipcShared.nvlogOwner = OWN_CPU2_REQ;
+            __dsync();
         }
-        else
+        else if (own == OWN_CPU0_RELEASED)
         {
-            s_lastFlushMs = Stm_GetTimeMs();
+            g_ipcShared.nvlogOwner = OWN_CPU2;
+            __dsync();
+            Debug_Print("[NVLOG] CPU2 owns NvLog and DFlash0\r\n");
+        }
+        else if (own == OWN_CPU2)
+        {
+            prv_OwnerService();
         }
     }
+    else if (core == 0u)
+    {
+        if (own == OWN_CPU0)          prv_OwnerService();
+        else if (own == OWN_CPU2_REQ) prv_Release();
+        else                          prv_FallbackService();
+    }
+}
+
+boolean NvLog_HandoffDone(void)
+{
+    return (g_ipcShared.nvlogOwner == OWN_CPU2);
+}
+
+NvLog_Status_t NvLog_RequestSeal(uint8 shutdownType)
+{
+    uint32 core = IfxCpu_getCoreIndex();
+    NvLog_Ring_t *r;
+
+    if (g_nvShared.magic != NVLOG_SHARED_MAGIC) return NVLOG_ERR_NOT_INIT;
+    if (core >= NVLOG_NUM_CORES) return NVLOG_ERR_PARAM;
+
+    r = &g_nvShared.ring[core];
+    r->sealType = shutdownType;
+    r->sealMs   = Stm_GetTimeMs();
+    __dsync();
+    r->sealSeq++;
+    return NVLOG_OK;
 }
 
 NvLog_Status_t NvLog_SealSlot(uint8 shutdownType)
 {
     NvLog_Status_t status;
-    uint32 sealMs;
+
+    if (!prv_IsOwner())
+    {
+        return NvLog_RequestSeal(shutdownType);
+    }
 
     if (!s_initialised) return NVLOG_ERR_NOT_INIT;
-
-    /* Flush any remaining RAM events */
-    (void)NvLog_Flush();
-    sealMs = Stm_GetTimeMs();
-
-    /* SEALED record: data = shutdown type, positions used before it */
-    {
-        uint32 data[4] = { (uint32)shutdownType, s_eventsInSlot, 0u, 0u };
-        NvLog_Event_t sealEvt;
-        prv_BuildEvent(&sealEvt, NVLOG_EVT_SLOT_SEALED, NVLOG_SRC_SYSTEM,
-                       NVLOG_SEV_INFO, data);
-        status = prv_WriteEventToDFlash(&sealEvt);
-        if (status == NVLOG_ERR_DFLASH)
-        {
-            status = prv_WriteEventToDFlash(&sealEvt);   /* next position */
-        }
-    }
-
-    if (prv_WriteHeaderSeal(shutdownType, sealMs) != NVLOG_OK)
-    {
-        status = NVLOG_ERR_DFLASH;
-    }
-
-    Debug_Printf("[NVLOG] Slot %u sealed (%u records)%s\r\n",
-                 (unsigned)s_activeSlot, (unsigned)s_eventsInSlot,
-                 (status == NVLOG_OK) ? "" : " - write error");
+    if (!DFlash_TryLock()) return NVLOG_ERR_BUSY;
+    status = prv_SealLocked(shutdownType, FALSE, 0u);
+    g_nvShared.inlineSeals++;
+    DFlash_Unlock();
     return status;
+}
+
+NvLog_Status_t NvLog_SealSlotWait(uint8 shutdownType, uint32 timeoutMs)
+{
+    uint32 core = IfxCpu_getCoreIndex();
+    uint32 startMs;
+    uint32 seq;
+    NvLog_Status_t status;
+
+    if (prv_IsOwner() || (core >= NVLOG_NUM_CORES))
+    {
+        return NvLog_SealSlot(shutdownType);
+    }
+
+    status = NvLog_SealSlot(shutdownType);
+    if (status != NVLOG_OK) return status;
+
+    seq     = g_nvShared.ring[core].sealSeq;
+    startMs = Stm_GetTimeMs();
+    while ((sint32)(g_nvShared.ring[core].sealAck - seq) < 0)
+    {
+        if ((Stm_GetTimeMs() - startMs) >= timeoutMs) return NVLOG_ERR_TIMEOUT;
+    }
+    return NVLOG_OK;
+}
+
+void NvLog_NoteSessionStart(void)
+{
+    uint32 core = IfxCpu_getCoreIndex();
+    uint32 seals;
+    uint32 c;
+
+    if ((g_nvShared.magic != NVLOG_SHARED_MAGIC) || (core >= NVLOG_NUM_CORES)) return;
+
+    seals = g_nvShared.inlineSeals;
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        seals += g_nvShared.ring[c].sealSeq;
+    }
+    if (seals != g_nvShared.ring[core].sessionSeals)
+    {
+        g_nvShared.ring[core].sessionSeals = seals;
+        (void)NvLog_WriteU32(NVLOG_EVT_SESSION_START, NVLOG_SRC_SYSTEM, NVLOG_SEV_INFO, seals);
+    }
 }
 
 NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
@@ -662,21 +1189,45 @@ NvLog_Status_t NvLog_ReadSlotHeader(uint8 slotIdx, NvLog_SlotHeader_t *pHdr)
 
 void NvLog_GetStats(NvLog_Stats_t *pStats)
 {
+    uint32 c;
+    uint32 buffered = 0u;
+    uint32 pushed   = 0u;
+    uint32 limited  = 0u;
+
     if (pStats == NULL_PTR) return;
 
-    pStats->activeSlot       = s_activeSlot;
-    pStats->bootCounter      = s_bootCounter;
-    pStats->eventsInSlot     = s_eventsInSlot;
-    pStats->eventsBuffered   = s_ramCount;
-    pStats->totalEventsLogged = s_totalLogged;
-    pStats->flushCount       = s_flushCount;
-    pStats->flushErrors      = s_flushErrors;
-    pStats->lastEventType    = s_lastEvtType;
+    for (c = 0u; c < NVLOG_NUM_CORES; c++)
+    {
+        NvLog_Ring_t *r = &g_nvShared.ring[c];
+        buffered += r->head - r->tail;
+        pushed   += r->pushed;
+        limited  += r->rateLimited;
+        pStats->ringDrops[c]     = r->drops;
+        pStats->ringHighWater[c] = r->highWater;
+    }
+
+    pStats->activeSlot        = s_activeSlot;
+    pStats->bootCounter       = s_bootCounter;
+    pStats->eventsInSlot      = s_eventsInSlot;
+    pStats->eventsBuffered    = buffered;
+    pStats->totalEventsLogged = pushed;
+    pStats->flushCount        = s_flushCount;
+    pStats->flushErrors       = s_flushErrors;
+    pStats->lastEventType     = s_lastEvtType;
+    pStats->owner             = (uint8)g_ipcShared.nvlogOwner;
+    pStats->degraded          = DFlash_IsDegraded();
+    pStats->ringEntries       = NVLOG_RING_ENTRIES;
+    pStats->rateLimited       = limited;
+    pStats->writeDrops        = s_writeDrops;
+    pStats->slotFullDrops     = s_slotFullDrops;
+    pStats->fallbackWrites    = g_nvShared.fallbackWrites;
+    pStats->fallbackSkips     = g_nvShared.fallbackSkips;
 }
 
 void NvLog_DumpSlotInfo(void)
 {
     NvLog_SlotHeader_t hdr;
+    NvLog_Stats_t st;
     uint8 i;
 
     Debug_Print("[NVLOG] === Slot Summary ===\r\n");
@@ -703,11 +1254,22 @@ void NvLog_DumpSlotInfo(void)
         }
     }
 
-    Debug_Printf("[NVLOG] RAM buffer: %u/%u events pending\r\n",
-                 (unsigned)s_ramCount, (unsigned)NVLOG_RAM_BUF_COUNT);
-    Debug_Printf("[NVLOG] Session: %u logged, %u flushed, %u errors\r\n",
-                 (unsigned)s_totalLogged, (unsigned)s_flushCount,
-                 (unsigned)s_flushErrors);
+    NvLog_GetStats(&st);
+    Debug_Printf("[NVLOG] Owner state %u, DFlash owner CPU%u%s\r\n",
+                 (unsigned)st.owner, (unsigned)DFlash_GetOwner(),
+                 st.degraded ? ", DFLASH DEGRADED" : "");
+    Debug_Printf("[NVLOG] Rings (%u each): pending %u, high-water %u/%u/%u/%u, drops %u/%u/%u/%u\r\n",
+                 (unsigned)st.ringEntries, (unsigned)st.eventsBuffered,
+                 (unsigned)st.ringHighWater[0], (unsigned)st.ringHighWater[1],
+                 (unsigned)st.ringHighWater[2], (unsigned)st.ringHighWater[3],
+                 (unsigned)st.ringDrops[0], (unsigned)st.ringDrops[1],
+                 (unsigned)st.ringDrops[2], (unsigned)st.ringDrops[3]);
+    Debug_Printf("[NVLOG] Session: %u logged, %u passes, %u errors, %u rate-limited\r\n",
+                 (unsigned)st.totalEventsLogged, (unsigned)st.flushCount,
+                 (unsigned)st.flushErrors, (unsigned)st.rateLimited);
+    Debug_Printf("[NVLOG] Dropped: %u write, %u slot-full; fallback %u written, %u skipped\r\n",
+                 (unsigned)st.writeDrops, (unsigned)st.slotFullDrops,
+                 (unsigned)st.fallbackWrites, (unsigned)st.fallbackSkips);
 }
 
 void NvLog_DumpRecent(uint8 slot, uint32 count)

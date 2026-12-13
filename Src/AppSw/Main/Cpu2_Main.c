@@ -56,9 +56,13 @@ void core2_main(void)
             Debug_Print("[CPU2] debug UART, CLI, NvLog, FwUpdate\r\n");
         }
 
-        if (g_ipcShared.uartOwner == 3u)
+        /* nvlogOwner handshake, then drain as owner (also the heartbeat
+         * the CPU0 fallback watches). */
+        NvLog_Run();
+
+        /* Every DFlash0 writer below needs CPU2 to own DFlash0. */
+        if ((g_ipcShared.uartOwner == 3u) && NvLog_HandoffDone())
         {
-            NvLog_Run();
             FwUpdate_Run();
             DebugCli_Run();
             DebugCli_Poll();

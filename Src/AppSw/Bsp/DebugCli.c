@@ -324,8 +324,7 @@ static void prv_CmdPowerOff(void)
         return;
     }
     Debug_Printf("  Requesting power off (state=%u)...\r\n", (unsigned)state);
-    NvLog_WriteU32(NVLOG_EVT_SHUTDOWN_OPERATOR, NVLOG_SRC_DEBUG,
-                   NVLOG_SEV_INFO, 0u);
+    /* PowerManager logs SHUT_OPER and seals when it reaches OFF/S5. */
     if (!Ipc_SendCommandWait(IPC_CMD_POWER_OFF, 0u, 500u))
         Debug_Print("  ERROR: CPU1 did not ack\r\n");
 }
@@ -333,9 +332,7 @@ static void prv_CmdPowerOff(void)
 static void prv_CmdForceOff(void)
 {
     Debug_Print("  Forcing power off...\r\n");
-    NvLog_WriteU32(NVLOG_EVT_SHUTDOWN_FORCED, NVLOG_SRC_DEBUG,
-                   NVLOG_SEV_WARNING, 0u);
-    NvLog_SealSlot(NVLOG_EVT_SHUTDOWN_FORCED);
+    /* PowerManager logs SHUT_FORCE and seals when it reaches OFF. */
     if (!Ipc_SendCommandWait(IPC_CMD_FORCED_OFF, 0u, 2000u))  /* 2s timeout */
         Debug_Print("  ERROR: CPU1 did not ack\r\n");
 }

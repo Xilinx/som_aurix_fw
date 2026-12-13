@@ -369,6 +369,7 @@ int core0_main(void)
     /*  Phase 2: Flash + NV + SOTA (CPU0 owned)                       */
     /* ============================================================== */
     DFlash_Init();
+    DFlash_RegisterKeepAlive(prv_FlashKeepAlive);
     Debug_Print("[SYS] Init: DFlash OK\r\n");
     if (g_wdtOwner == 0u) Tlf35585_ServiceWdt();
     NvLog_Init();
@@ -376,6 +377,7 @@ int core0_main(void)
     Debug_Print("[SYS] Init: NvLog OK\r\n");
     prv_ReportTlfBootCause();
     prv_ReportResetCause();
+    (void)NvLog_Flush();                 /* CPU0's ring until the main loop drains it */
     //SelfTest_DFlash();
 
     PFlash_Init();
@@ -409,6 +411,7 @@ int core0_main(void)
         Debug_Print("[BIST] POST skipped (no pending update)\r\n");
     }
     Debug_Print("[SYS] Init: POST complete\r\n");
+    (void)NvLog_Flush();
     /* On core-init timeout: g_wdtOwner stays 0 and the loop below
      * keeps servicing the TLF. FuSa init is skipped. */
 
@@ -441,6 +444,10 @@ int core0_main(void)
         }
 
         ComHpcWdt_Run();
+
+        /* Owner until CPU2 asks; then last drain + handoff; then the
+         * fallback writer check. */
+        NvLog_Run();
 
         if (g_ipcShared.uartOwner < 2u)
         {

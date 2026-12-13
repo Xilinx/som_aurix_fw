@@ -214,6 +214,7 @@ typedef struct
     volatile uint32    cpu3Ready;       /**< CPU3 USB-PD init done */
     volatile uint32    sysmonPause;
     volatile uint32    uartOwner;       /**< 0 CPU0, 1 CPU2 requested, 2 CPU0 stopped, 3 CPU2 */
+    volatile uint32    nvlogOwner;      /**< NvLog drain + DFlash0 owner, same 0-3 states as uartOwner */
     volatile uint32    faultInjectSs;   /**< CPU2 CLI -> CPU0: force SS asserted (FAULT_INJECT_ENABLE) */
 } Ipc_SharedMem_t;
 
