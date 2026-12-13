@@ -95,6 +95,7 @@ void core3_main(void)
             {
                 UsbPdManager_OnS0Exit();
             }
+            UsbPdManager_RunOffS0();
             wasOn = FALSE;
         }
 

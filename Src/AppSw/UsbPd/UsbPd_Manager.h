@@ -142,6 +142,12 @@ void UsbPdManager_OnS0Entry(void);
  */
 void UsbPdManager_OnS0Exit(void);
 
+/**
+ * @brief CPU3 pass while not in S0: keeps the PD ports disabled (port policy)
+ *        and completes an open port command. No hand-off processing.
+ */
+void UsbPdManager_RunOffS0(void);
+
 /** @brief Re-apply the HPD gates from the live S0 / P15.5 / APU-mode state. */
 void UsbPdManager_ResyncHpd(void);
 

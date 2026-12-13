@@ -46,6 +46,7 @@ typedef enum
     CYPD_ERR_BAD_IMAGE,     /* DEVICE_MODE[1:0] = 3 (invalid image)          */
     CYPD_ERR_RESPONSE,      /* command returned a non-Success response code  */
     CYPD_ERR_INVALID,       /* bad argument                                  */
+    CYPD_ERR_BUSY,          /* an async command still owns that response queue */
 } Cypd_Status_t;
 
 /* ---- One decoded message from a RESPONSE / PD_RESPONSE register ---------- */
@@ -108,6 +109,23 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
  *        response timeout).
  */
 uint8 Cypd_GetLastWriteResponse(uint8 devIdx);
+
+/**
+ * @brief Start a slow HPI command (e.g. PORT_DISABLE, which can take ~1 s)
+ *        without waiting for its response. The response arrives later as a
+ *        command response (isEvent = FALSE) from Cypd_ServiceInterrupts on the
+ *        queue of @p reg16. Until then, or until Cypd_HpiAsyncAbandon(),
+ *        Cypd_HpiWrite to that queue returns CYPD_ERR_BUSY so it cannot
+ *        consume the response. One async command per device at a time.
+ */
+Cypd_Status_t Cypd_HpiWriteAsync(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
+                                 uint16 len);
+
+/** @brief TRUE while an async command on @p devIdx awaits its response. */
+boolean Cypd_HpiAsyncPending(uint8 devIdx);
+
+/** @brief Give up on the pending async command (timeout or PD reset). */
+void Cypd_HpiAsyncAbandon(uint8 devIdx);
 
 /* ======================================================================== */
 /*  Layer 3 : interrupt service                                             */

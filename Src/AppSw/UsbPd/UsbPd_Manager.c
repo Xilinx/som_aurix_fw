@@ -17,6 +17,7 @@
 #include "UsbPd_Hpd.h"
 #include "UsbPd_Handoff.h"
 #include "UsbPd_ApuIf.h"
+#include "UsbPd_PortCtl.h"
 #include "I2c_Slave.h"
 #include "NvLog.h"
 #include "Stm_Timer.h"
@@ -29,6 +30,17 @@
 
 
 #if (USBPD_FEATURE_ENABLE == 1u)
+
+/* Port policy: PD ports are disabled outside S0 and enabled at S0 entry one
+ * controller at a time, each only once P15.5 is high and that port's Crossbar
+ * Ready reads 1. A port that cannot be enabled never holds up the other.
+ * 0 = the PD firmware owns its port enable (only the terminal-failure bounce
+ * disables and re-enables a port). */
+#ifndef USBPD_PORT_POLICY_ENABLE
+#define USBPD_PORT_POLICY_ENABLE    1u
+#endif
+/* Crossbar Ready poll interval for a port waiting to be enabled. */
+#define USBPD_PORT_XBAR_POLL_MS     100u
 
 /* ================================================================== */
 /*  State                                                             */
@@ -54,6 +66,7 @@ static boolean            s_inS0        = FALSE;   /* between OnS0Entry/Exit */
 static boolean            s_apuReady    = FALSE;   /* P15.5 high: APU out of reset */
 static boolean            s_apuReadyPrev = FALSE;
 static boolean            s_apuIntPrev   = FALSE;  /* P10.8 last level */
+static uint32             s_xbarPollMs[CYPD_DEVICE_COUNT];
 
 /* ================================================================== */
 /*  Private helpers                                                   */
@@ -173,10 +186,14 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
 {
     const char *name = CYPD_DEVICES[devIdx].name;
 
-    /* Command responses (Success/error) are consumed inside the driver; by
-     * the time a message reaches us it should be an asynchronous event. */
+    /* Command responses (Success/error) are consumed inside the driver,
+     * except those of the asynchronous port commands. */
     if (!ev->isEvent)
     {
+        if (UsbPd_PortCtl_OnResponse(devIdx, ev->port, ev->code))
+        {
+            return;
+        }
         Debug_Printf("[USBPD %s] response code 0x%02X (%s)\r\n",
                      name, ev->code, Cypd_EventName(ev->code));
         return;
@@ -190,6 +207,7 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
              * untouched), drop HPD, re-init, then re-read the PD. */
             Debug_Printf("[USBPD %s] RESET_COMPLETE - controller rebooted, "
                          "re-running HPI init\r\n", name);
+            UsbPd_PortCtl_OnPdReset(devIdx);
             UsbPd_Handoff_OnPdReset(devIdx);
             UsbPd_Hpd_ProcessEvent(devIdx, HPD_EVENT_LOW);
             (void)Cypd_HpiInit(devIdx);
@@ -412,7 +430,10 @@ static void prv_ResyncPortState(uint8 devIdx)
  */
 static boolean prv_BringUpDevice(uint8 devIdx)
 {
-    Cypd_Status_t st = Cypd_HardReset(devIdx);
+    Cypd_Status_t st;
+
+    UsbPd_PortCtl_OnPdReset(devIdx);    /* the bring-up may reset the PD */
+    st = Cypd_HardReset(devIdx);
     if (st != CYPD_OK)
     {
         s_devPresent[devIdx] = FALSE;
@@ -451,6 +472,73 @@ static boolean prv_BringUpDevice(uint8 devIdx)
     return TRUE;
 }
 
+/* Crossbar Ready for a port waiting to be enabled: a fresh Type-3 read at
+ * most every USBPD_PORT_XBAR_POLL_MS. While a hand-off is open its own Type-3
+ * reads keep the mirror current, and a read from here could consume its
+ * Command Complete source, so the mirror is used instead. */
+static boolean prv_XbarReadyForEnable(uint8 devIdx)
+{
+    if (UsbPd_Handoff_IsActive())
+    {
+        return UsbPd_ApuIf_GetCrossbarMirror(devIdx);
+    }
+    if (!Stm_IsElapsedMs(&s_xbarPollMs[devIdx], USBPD_PORT_XBAR_POLL_MS))
+    {
+        return FALSE;
+    }
+    return UsbPd_ApuIf_IsCrossbarReady(devIdx);
+}
+
+/* One port command at a time across both controllers. */
+static void prv_PortPolicyRun(void)
+{
+    uint8 i;
+
+    if (UsbPd_PortCtl_AnyBusy())
+    {
+        return;
+    }
+
+#if (USBPD_PORT_POLICY_ENABLE != 0u)
+    if (!s_inS0)
+    {
+        for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+        {
+            if (s_devPresent[i] &&
+                (UsbPd_PortCtl_GetState(i) != USBPD_PORT_CTL_DISABLED) &&
+                UsbPd_PortCtl_Disable(i, "not in S0"))
+            {
+                return;
+            }
+        }
+        return;
+    }
+#else
+    if (!s_inS0)
+    {
+        return;
+    }
+#endif
+
+    if (!s_apuReady)
+    {
+        return;
+    }
+    for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+    {
+        if (!s_devPresent[i] ||
+            (UsbPd_PortCtl_GetState(i) == USBPD_PORT_CTL_ENABLED) ||
+            !prv_XbarReadyForEnable(i))
+        {
+            continue;
+        }
+        if (UsbPd_PortCtl_Enable(i, "S0, APU ready, Crossbar Ready"))
+        {
+            return;
+        }
+    }
+}
+
 /* ================================================================== */
 /*  Public API                                                        */
 /* ================================================================== */
@@ -470,6 +558,10 @@ void UsbPdManager_Init(void)
 
     /* Phase 3: the 0xE0 PD-to-EC hand-off state machine (APU stubbed). */
     UsbPd_Handoff_Init();
+
+    UsbPd_PortCtl_Init((USBPD_PORT_POLICY_ENABLE != 0u) ? USBPD_PORT_CTL_UNKNOWN
+                                                        : USBPD_PORT_CTL_ENABLED);
+    memset(s_xbarPollMs, 0, sizeof(s_xbarPollMs));
 
     uint8 i;
 
@@ -611,11 +703,15 @@ void UsbPdManager_Run(void)
     /* Phase 3: advance the hand-off state machine + APU-stub timers. */
     UsbPd_Handoff_Run();
 
+    UsbPd_PortCtl_Run();
+    prv_PortPolicyRun();
+
     /* Hold the fast (5 ms) cadence for a few services after any activity, so
      * a plug/unplug burst is drained promptly, then decay to the 50 ms idle
      * cadence. A still-asserted edge flag, or an open hand-off request, also
      * keeps us busy (a hand-off cannot run at the 50 ms idle rate). */
-    if (activity || s_intrFlag || UsbPd_Handoff_IsActive() || UsbPd_Hpd_IsBusy())
+    if (activity || s_intrFlag || UsbPd_Handoff_IsActive() || UsbPd_Hpd_IsBusy() ||
+        UsbPd_PortCtl_AnyBusy())
     {
         s_busyHold = USBPD_BUSY_HOLD_TICKS;
     }
@@ -638,6 +734,29 @@ void UsbPdManager_Run(void)
 
     /* v0.2: HPD pulse timing */
     UsbPd_Hpd_Run();
+}
+
+void UsbPdManager_RunOffS0(void)
+{
+    uint8 i;
+
+    (void)prv_ConsumeIntr();
+    if (UsbPd_PortCtl_AnyBusy())
+    {
+        /* Only the open port command's response is wanted here; other PD
+         * events are read as well and handled as usual. */
+        for (i = 0u; i < CYPD_DEVICE_COUNT; i++)
+        {
+            uint8 serviced = 0u;
+            if (s_devPresent[i] && Cypd_IsIntAsserted(i))
+            {
+                (void)prv_ServiceDevice(i, &serviced);
+            }
+        }
+        UsbPd_PortCtl_Run();
+    }
+    prv_PortPolicyRun();
+    s_busyHold = UsbPd_PortCtl_AnyBusy() ? USBPD_BUSY_HOLD_TICKS : 0u;
 }
 
 UsbPd_PortState_t UsbPdManager_GetPortState(uint8 portIdx)
@@ -790,6 +909,7 @@ void UsbPdManager_Init(void)
 }
 
 void UsbPdManager_Run(void) { }
+void UsbPdManager_RunOffS0(void) { }
 
 UsbPd_PortState_t UsbPdManager_GetPortState(uint8 portIdx)
 {

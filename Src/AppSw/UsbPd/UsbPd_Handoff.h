@@ -59,6 +59,7 @@ typedef enum
     USBPD_HOF_APU_BUSY,     /* Type-1 written, waiting for the command status */
     USBPD_HOF_RECOVERING,   /* between a failed attempt and the retry         */
     USBPD_HOF_DONE,         /* completed, Busy cleared (transient)            */
+    USBPD_HOF_TERMFAIL,     /* terminal failure: PORT_DISABLE open, Busy held */
 } UsbPd_HofState_t;
 
 /** Diagnostics snapshot for one port. */

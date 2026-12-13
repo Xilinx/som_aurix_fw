@@ -34,6 +34,9 @@
 static boolean s_devInitOk[CYPD_DEVICE_COUNT];
 /* Response code byte of the last Cypd_HpiWrite (0xFF = none was read). */
 static uint8   s_lastWrResp[CYPD_DEVICE_COUNT];
+/* Response queue owned by a pending async command: 0 = none, else the
+ * INTR_REG bit of that queue (HPI_INTR_DEV / _PORT0 / _PORT1). */
+static uint8   s_asyncIntrBit[CYPD_DEVICE_COUNT];
 
 /* ======================================================================== */
 /*  Private I2C helpers                                                     */
@@ -118,6 +121,12 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
 
     s_lastWrResp[devIdx] = 0xFFu;
 
+    prv_RespChannel(reg16, &respReg, &intrBit);
+    if (s_asyncIntrBit[devIdx] == intrBit)
+    {
+        return CYPD_ERR_BUSY;
+    }
+
     /* 1. Issue the raw write. */
     if (I2cMaster_WriteReg16_Bus(prv_Bus(devIdx), prv_Addr(devIdx),
                                  reg16, pBuf, len) != I2C_OK)
@@ -127,7 +136,6 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
 
     /* 2. Every valid register write produces a response + INTR#. Wait for
      *    the matching INTR_REG bit so we can read and consume that response. */
-    prv_RespChannel(reg16, &respReg, &intrBit);
     tStart = Stm_GetTimeMs();
     do
     {
@@ -171,6 +179,55 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
 uint8 Cypd_GetLastWriteResponse(uint8 devIdx)
 {
     return (devIdx < CYPD_DEVICE_COUNT) ? s_lastWrResp[devIdx] : 0xFFu;
+}
+
+Cypd_Status_t Cypd_HpiWriteAsync(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
+                                 uint16 len)
+{
+    uint16 respReg;
+    uint8  intrBit;
+
+    if ((devIdx >= CYPD_DEVICE_COUNT) || (pBuf == NULL_PTR) || (len == 0u))
+    {
+        return CYPD_ERR_INVALID;
+    }
+    if (s_asyncIntrBit[devIdx] != 0u)
+    {
+        return CYPD_ERR_BUSY;
+    }
+    if (I2cMaster_WriteReg16_Bus(prv_Bus(devIdx), prv_Addr(devIdx),
+                                 reg16, pBuf, len) != I2C_OK)
+    {
+        return CYPD_ERR_I2C;
+    }
+    prv_RespChannel(reg16, &respReg, &intrBit);
+    (void)respReg;
+    s_asyncIntrBit[devIdx] = intrBit;
+    return CYPD_OK;
+}
+
+boolean Cypd_HpiAsyncPending(uint8 devIdx)
+{
+    return (boolean)((devIdx < CYPD_DEVICE_COUNT) && (s_asyncIntrBit[devIdx] != 0u));
+}
+
+void Cypd_HpiAsyncAbandon(uint8 devIdx)
+{
+    if (devIdx < CYPD_DEVICE_COUNT)
+    {
+        s_asyncIntrBit[devIdx] = 0u;
+    }
+}
+
+/* A command response read from a queue completes the async command that
+ * owns that queue. */
+static void prv_NoteAsyncResponse(uint8 devIdx, uint8 intrBit, const Cypd_Event_t *ev)
+{
+    if (!ev->isEvent && (ev->code != HPI_RESP_NO_RESPONSE) &&
+        (s_asyncIntrBit[devIdx] == intrBit))
+    {
+        s_asyncIntrBit[devIdx] = 0u;
+    }
 }
 
 /* ======================================================================== */
@@ -247,6 +304,7 @@ Cypd_Status_t Cypd_ServiceInterrupts(uint8 devIdx, Cypd_Event_t *pEvents,
             if (prv_ReadMessage(devIdx, HPI_REG_RESPONSE, 0u,
                                 CYPD_PORT_DEVICE, &pEvents[count]) == CYPD_OK)
             {
+                prv_NoteAsyncResponse(devIdx, HPI_INTR_DEV, &pEvents[count]);
                 if (pEvents[count].code != HPI_RESP_NO_RESPONSE)
                 {
                     count++;
@@ -262,6 +320,7 @@ Cypd_Status_t Cypd_ServiceInterrupts(uint8 devIdx, Cypd_Event_t *pEvents,
                                 HPI_REG_PD_RESPONSE_DATA, 0u,
                                 &pEvents[count]) == CYPD_OK)
             {
+                prv_NoteAsyncResponse(devIdx, HPI_INTR_PORT0, &pEvents[count]);
                 if (pEvents[count].code != HPI_RESP_NO_RESPONSE)
                 {
                     count++;
@@ -278,6 +337,7 @@ Cypd_Status_t Cypd_ServiceInterrupts(uint8 devIdx, Cypd_Event_t *pEvents,
                                 (uint16)(HPI_REG_PD_RESPONSE_DATA + 0x1000u),
                                 1u, &pEvents[count]) == CYPD_OK)
             {
+                prv_NoteAsyncResponse(devIdx, HPI_INTR_PORT1, &pEvents[count]);
                 if (pEvents[count].code != HPI_RESP_NO_RESPONSE)
                 {
                     count++;

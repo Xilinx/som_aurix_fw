@@ -24,6 +24,7 @@
 #include "UsbPd_Handoff.h"
 #include "UsbPd_Hpd.h"
 #include "UsbPd_ApuIf.h"
+#include "UsbPd_PortCtl.h"
 #include "Platform_PinCfg.h"
 #include "FwUpdate.h"
 #include "I2c_Master.h"
@@ -1119,6 +1120,16 @@ static void prv_CmdUsbPd(const char *args)
                          (unsigned)hs.busy, (unsigned)hs.pdOwned,
                          hs.payload[0], hs.payload[1], hs.payload[2],
                          hs.payload[3], hs.payload[4], (unsigned)hs.elapsedMs);
+            {
+                UsbPd_PortCtlStatus_t pc;
+                memset(&pc, 0, sizeof(pc));
+                UsbPd_PortCtl_GetStatus(i, &pc);
+                Debug_Printf("          PD port %s: commands=%u failures=%u "
+                             "last=%u ms max=%u ms\r\n",
+                             UsbPd_PortCtl_StateName(pc.state),
+                             (unsigned)pc.commands, (unsigned)pc.failures,
+                             (unsigned)pc.lastMs, (unsigned)pc.maxMs);
+            }
         }
         return;
     }
