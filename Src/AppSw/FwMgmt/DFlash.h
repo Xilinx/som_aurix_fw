@@ -8,7 +8,9 @@
  *
  * DFlash0 on TC38x:
  *   - Base address   : 0xAF000000
- *   - Total size     : 256 KB  (single-ended mode, default)
+ *   - Device size    : 512 KB (TC38x addendum datasheet).  This driver
+ *                      only accepts addresses in the first 256 KB
+ *                      (DFLASH0_SIZE); the firmware uses 148 KB of it.
  *   - Sector size    : 4 KB
  *   - Page size      : 8 bytes  (smallest programmable unit)
  *   - Erase value    : 0x00  (TriCore NVM erase state is all-zeros)
@@ -45,9 +47,8 @@
 /*  FW-MGMT-08 : SOTA metadata          4 KB  (1 sector)             */
 /*  FW-MGMT-09 : Crash log buffers    128 KB  (32 sectors, 4x32KB)   */
 /*  FW-MGMT-10 : Carrier USB config    16 KB  (4 sectors)            */
-/*             : Reserved              108 KB                         */
-/*                                    ------                          */
-/*                            Total   256 KB                          */
+/*             : Unused in driver window 108 KB                       */
+/*             : Outside driver window   256 KB (rest of DFlash0)     */
 /* ------------------------------------------------------------------ */
 
 /* SOTA metadata — boot counter, pending-update flag, image CRC */

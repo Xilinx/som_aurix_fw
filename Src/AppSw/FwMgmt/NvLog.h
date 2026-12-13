@@ -22,18 +22,34 @@
  *
  * Slot capacity: (32768 - 32) / 32 = 1023 events per slot.
  *
- * The active slot index is stored in the first sector of the
- * crash log region as part of the slot header.  On boot, NvLog_Init
- * scans all four slot headers to find the one with the highest
- * boot counter — that's the active slot.
+ * On boot, NvLog_Init scans the four slot headers, takes the one with
+ * the highest boot counter as the previous boot, and starts this boot in
+ * the next slot (one multi-sector erase).  One slot = one AURIX boot.
  *
  * Write strategy:
- *   - Events are buffered in a RAM ring buffer (NVLOG_RAM_BUF_COUNT)
- *   - NvLog_Flush() writes buffered events to the active DFlash slot
- *   - NvLog_Flush() is called periodically from the main loop
- *   - NvLog_SealSlot() is called on emergency/unexpected shutdown:
- *     flushes remaining events, marks the slot as sealed, advances
- *     to the next slot (erasing it if needed)
+ *   - Events are buffered in RAM and appended to the active slot.
+ *   - The slot is never erased again until its next reuse, and no 8-byte
+ *     DFlash page is programmed more than once between erases.  A record
+ *     whose write fails is skipped, never re-programmed.
+ *   - NvLog_SealSlot() appends a SEALED record.  It does not erase.
+ *
+ * Slot header, written in two steps (each 8-byte page programmed once):
+ *   bytes  0- 7  magic, bootCounter            at slot init
+ *   bytes 16-23  sealTimestamp, shutdownType   first seal, written first
+ *   bytes  8-15  eventCount, sealMagic         first seal, written last
+ *   bytes 24-31  reserved                      never programmed
+ * Seal magic is programmed last, so a power cut mid-seal leaves the slot
+ * looking unsealed rather than half-sealed.  A later seal in the same
+ * slot only appends a SEALED record.  eventCount is advisory: readers
+ * always count records by scanning.
+ *
+ * Reading rules:
+ *   - A record whose 32 bytes are all zero (erased) is blank and marks
+ *     the end of the slot's data.  A non-blank record with eventType 0
+ *     or a bad checksum is reported as corrupt and skipped.
+ *   - Clean vs crash is decided by the last valid record, not by the
+ *     header seal flag: a slot whose last valid record is SEALED ended
+ *     cleanly; anything else did not.
  *
  * The implementation does NOT migrate logs between slots.
  * Old slots are preserved until overwritten by rotation.
@@ -140,9 +156,9 @@ typedef struct
     uint8  source;
     uint8  seqNum;
     uint32 data[4];         /**< 16-byte payload */
-    uint32 checksum;        /**< XOR over first 24 bytes */
-    uint32 reserved;        /**< pad to 32 for DFlash 8-byte page alignment */
-} NvLog_Event_t;   
+    uint32 checksum;        /**< XOR of every other 32-bit word, reserved included */
+    uint32 reserved;        /**< written as 0 */
+} NvLog_Event_t;
 
 /* ================================================================== */
 /*  Slot header (32 bytes — first record in each 32KB slot)           */
@@ -152,13 +168,13 @@ typedef struct
 
 typedef struct
 {
-    uint32 magic;           /**< NVLOG_SLOT_MAGIC when active */
-    uint32 bootCounter;     /**< Incremented each boot cycle */
-    uint32 eventCount;      /**< Number of events written to this slot */
-    uint32 sealMagic;       /**< NVLOG_SLOT_SEALED when slot is closed */
-    uint32 sealTimestamp;   /**< Timestamp when slot was sealed */
-    uint32 shutdownType;    /**< NvLog_EventType_t of the shutdown that sealed it */
-    uint32 reserved[2];
+    uint32 magic;           /**< [0]  NVLOG_SLOT_MAGIC, written at init */
+    uint32 bootCounter;     /**< [4]  incremented each boot, written at init */
+    uint32 eventCount;      /**< [8]  record positions used at first seal (advisory) */
+    uint32 sealMagic;       /**< [12] NVLOG_SLOT_SEALED, programmed last at first seal */
+    uint32 sealTimestamp;   /**< [16] ms since boot at first seal */
+    uint32 shutdownType;    /**< [20] NvLog_EventType_t of the first seal */
+    uint32 reserved[2];     /**< [24] never programmed */
 } NvLog_SlotHeader_t;       /* 32 bytes */
 
 /* ================================================================== */
@@ -217,6 +233,22 @@ typedef struct
     uint8  lastEventType;       /**< Event type of the last event accepted (0 = none) */
 } NvLog_Stats_t;
 
+/** Result of scanning one slot. */
+typedef struct
+{
+    uint32 used;        /**< record positions before the first blank record */
+    uint32 valid;       /**< records with a good checksum and non-zero type */
+    uint32 corrupt;     /**< non-blank records that are not valid */
+    uint8  lastType;    /**< eventType of the last valid record (0 = none) */
+} NvLog_SlotScan_t;
+
+typedef enum
+{
+    NVLOG_REC_BLANK   = 0u,
+    NVLOG_REC_VALID   = 1u,
+    NVLOG_REC_CORRUPT = 2u,
+} NvLog_RecState_t;
+
 /* ================================================================== */
 /*  Public API                                                        */
 /* ================================================================== */
@@ -269,11 +301,12 @@ NvLog_Status_t NvLog_Flush(void);
 void NvLog_Run(void);
 
 /**
- * @brief  Seal the active slot and advance to the next.
+ * @brief  Seal the active slot.
  *
- * Called on emergency/unexpected shutdown.  Flushes remaining
- * events, writes a SLOT_SEALED event, marks the header, and
- * erases the next slot so it's ready for the next boot.
+ * Flushes pending events and appends a SLOT_SEALED record.  On the
+ * first seal of the slot it also programs the header seal fields.
+ * Nothing is erased; later events of the same boot are appended after
+ * the SEALED record.
  *
  * @param  shutdownType  The event type that triggered the seal
  *                       (e.g. NVLOG_EVT_SHUTDOWN_FAULT).
@@ -281,9 +314,9 @@ void NvLog_Run(void);
 NvLog_Status_t NvLog_SealSlot(uint8 shutdownType);
 
 /**
- * @brief  Read events from a specific slot.
+ * @brief  Read the valid events of a slot, oldest first.
  *
- * For the debug CLI to dump logged events.
+ * Counts by scanning; corrupt records are skipped.
  *
  * @param  slotIdx    Slot index (0-3).
  * @param  pEvents    Output buffer for events.
@@ -292,6 +325,19 @@ NvLog_Status_t NvLog_SealSlot(uint8 shutdownType);
  */
 NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
                               uint32 maxEvents, uint32 *pCount);
+
+/**
+ * @brief  Read one record position of a slot.
+ * @return NVLOG_REC_VALID, NVLOG_REC_CORRUPT or NVLOG_REC_BLANK
+ *         (also BLANK for an out-of-range position).
+ */
+NvLog_RecState_t NvLog_ReadRecord(uint8 slotIdx, uint32 idx, NvLog_Event_t *pEvt);
+
+/** @brief  Scan a slot: positions used, valid/corrupt records, last valid type. */
+NvLog_Status_t NvLog_ScanSlot(uint8 slotIdx, NvLog_SlotScan_t *pScan);
+
+/** @brief  Read a slot's 32-byte header. */
+NvLog_Status_t NvLog_ReadSlotHeader(uint8 slotIdx, NvLog_SlotHeader_t *pHdr);
 
 /**
  * @brief  Get current statistics.

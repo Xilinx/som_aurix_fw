@@ -797,64 +797,214 @@ uint32 SelfTest_Pm(void)
     return err;
 }
 
+#define NVLOG_TEST_COUNT        50u
+#define NVLOG_TEST_TAG          0x4E565453u     /* "NVTS" in data[2] */
+#define NVLOG_ARM_COUNT         8u
+#define NVLOG_ARM_TAG           0x4E564152u     /* "NVAR" in data[1] */
+
+/* Count MARKER records in a slot carrying (tagWord at tagIdx == tag) and
+ * (data[keyIdx] == key), and check they appear with data[0] = 0,1,2,... */
+static uint32 prv_NvCountMarkers(uint8 slot, uint32 tagIdx, uint32 tag,
+                                 uint32 keyIdx, uint32 key, boolean *pInOrder)
+{
+    NvLog_SlotScan_t scan;
+    NvLog_Event_t evt;
+    uint32 n;
+    uint32 found = 0u;
+
+    *pInOrder = TRUE;
+    (void)NvLog_ScanSlot(slot, &scan);
+    for (n = 0u; n < scan.used; n++)
+    {
+        if ((NvLog_ReadRecord(slot, n, &evt) == NVLOG_REC_VALID) &&
+            (evt.eventType == NVLOG_EVT_MARKER) &&
+            (evt.data[tagIdx] == tag) && (evt.data[keyIdx] == key))
+        {
+            if (evt.data[0] != found) { *pInOrder = FALSE; }
+            found++;
+        }
+    }
+    return found;
+}
+
+/* Markers present, in order, and the slot's last valid record is SEALED. */
+static uint32 prv_NvCheckSealedSlot(uint8 slot, uint32 token, const char *when)
+{
+    uint32 err = 0u;
+    boolean inOrder;
+    NvLog_SlotScan_t scan;
+    NvLog_SlotHeader_t hdr;
+    uint32 found = prv_NvCountMarkers(slot, 2u, NVLOG_TEST_TAG, 1u, token, &inOrder);
+
+    (void)NvLog_ScanSlot(slot, &scan);
+    (void)NvLog_ReadSlotHeader(slot, &hdr);
+
+    Debug_Printf("[TEST:NVLOG] %s: slot %u markers=%u/%u%s last=0x%02X "
+                 "valid=%u corrupt=%u hdr seal=%08X count=%u\r\n",
+                 when, (unsigned)slot, (unsigned)found, (unsigned)NVLOG_TEST_COUNT,
+                 inOrder ? "" : " (out of order)", (unsigned)scan.lastType,
+                 (unsigned)scan.valid, (unsigned)scan.corrupt,
+                 (unsigned)hdr.sealMagic, (unsigned)hdr.eventCount);
+
+    if ((found != NVLOG_TEST_COUNT) || !inOrder)
+    {
+        err++;
+        Debug_Printf("    FAIL: %s: markers missing or out of order\r\n", when);
+    }
+    if (scan.lastType != NVLOG_EVT_SLOT_SEALED)
+    {
+        err++;
+        Debug_Printf("    FAIL: %s: last valid record is not SEALED\r\n", when);
+    }
+    if ((hdr.sealMagic != NVLOG_SLOT_SEALED) || (hdr.eventCount == 0u) ||
+        (hdr.eventCount > scan.used))
+    {
+        err++;
+        Debug_Printf("    FAIL: %s: header seal fields not written\r\n", when);
+    }
+    return err;
+}
+
 uint32 SelfTest_NvLogStress(void)
 {
     uint32 err = 0u;
     NvLog_Stats_t before, after;
+    uint32 token = Stm_GetTimeMs() | 1u;
+    boolean inOrder;
+    uint8 slotBefore;
     uint32 i;
 
-    Debug_Print("[TEST:NVLOG] Stress: write 50 events, flush, verify...\r\n");
+    Debug_Print("[TEST:NVLOG] Write markers, flush, seal, re-init, read back...\r\n");
     NvLog_GetStats(&before);
+    slotBefore = before.activeSlot;
 
-    for (i = 0u; i < 50u; i++)
+    for (i = 0u; i < NVLOG_TEST_COUNT; i++)
     {
-        NvLog_WriteU32(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG,
-                       NVLOG_SEV_INFO, i);
+        uint32 d[4] = { i, token, NVLOG_TEST_TAG, 0u };
+        (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
     }
-
-    NvLog_Flush();
+    (void)NvLog_Flush();
     Tlf35585_ServiceWdt();
-    NvLog_GetStats(&after);
 
-    Debug_Printf("[TEST:NVLOG] Before: %u events, After: %u events\r\n",
-                 (unsigned)before.eventsInSlot,
-                 (unsigned)after.eventsInSlot);
-
-    if (after.eventsInSlot < before.eventsInSlot + 50u)
+    if (prv_NvCountMarkers(slotBefore, 2u, NVLOG_TEST_TAG, 1u, token, &inOrder)
+            != NVLOG_TEST_COUNT || !inOrder)
     {
         err++;
-        Debug_Print("[TEST:NVLOG] FAIL: event count mismatch\r\n");
+        Debug_Print("    FAIL: markers not read back from the active slot\r\n");
     }
 
-    /* Verify last event is readable */
-    Debug_Print("[TEST:NVLOG] Last 3 events:\r\n");
-    NvLog_DumpRecent(NVLOG_SLOT_ACTIVE, 3u);
-
-    /* Test seal + rotation */
     Debug_Print("[TEST:NVLOG] Sealing active slot...\r\n");
-    uint8 slotBefore = after.activeSlot;
-    NvLog_SealSlot(NVLOG_EVT_MARKER);
+    if (NvLog_SealSlot(NVLOG_EVT_MARKER) != NVLOG_OK)
+    {
+        err++;
+        Debug_Print("    FAIL: seal returned an error\r\n");
+    }
     Tlf35585_ServiceWdt();
+    err += prv_NvCheckSealedSlot(slotBefore, token, "after seal");
 
-    /* Re-init to pick up the new slot */
-    NvLog_Init();
+    /* Re-init moves to the next slot; the sealed slot must survive intact */
+    (void)NvLog_Init();
     Tlf35585_ServiceWdt();
     NvLog_GetStats(&after);
-
-    Debug_Printf("[TEST:NVLOG] Slot before=%u, after=%u\r\n",
-                 (unsigned)slotBefore, (unsigned)after.activeSlot);
-
     if (after.activeSlot == slotBefore)
     {
         err++;
-        Debug_Print("[TEST:NVLOG] FAIL: slot didn't rotate\r\n");
+        Debug_Print("    FAIL: slot didn't rotate\r\n");
     }
+    err += prv_NvCheckSealedSlot(slotBefore, token, "after re-init");
 
-    /* Verify old slot is readable from the new context */
-    Debug_Print("[TEST:NVLOG] Reading sealed slot:\r\n");
+    Debug_Print("[TEST:NVLOG] Sealed slot, last records:\r\n");
     NvLog_DumpRecent(slotBefore, 3u);
 
     Debug_Printf("[TEST:NVLOG] %s\r\n", prv_Result(err));
+    return err;
+}
+
+uint32 SelfTest_NvLogArm(boolean seal)
+{
+    NvLog_Stats_t st;
+    uint32 i;
+
+    NvLog_GetStats(&st);
+    for (i = 0u; i < NVLOG_ARM_COUNT; i++)
+    {
+        uint32 d[4] = { i, NVLOG_ARM_TAG, st.bootCounter, seal ? 0u : 1u };
+        (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
+    }
+    if (seal)
+    {
+        (void)NvLog_SealSlot(NVLOG_EVT_MARKER);
+    }
+    else
+    {
+        (void)NvLog_Flush();
+    }
+    Debug_Printf("[TEST:NVLOG_ARM] %u markers in slot %u (boot %u), %s.\r\n"
+                 "  Reset the AURIX now, then run: selftest nvlog-verify\r\n",
+                 (unsigned)NVLOG_ARM_COUNT, (unsigned)st.activeSlot,
+                 (unsigned)st.bootCounter, seal ? "sealed" : "NOT sealed (crash case)");
+    return 0u;
+}
+
+uint32 SelfTest_NvLogVerify(void)
+{
+    uint32 err = 0u;
+    NvLog_Stats_t st;
+    NvLog_SlotHeader_t hdr;
+    NvLog_SlotScan_t scan;
+    NvLog_Event_t evt;
+    boolean inOrder;
+    boolean expectClean = TRUE;
+    uint8 prev;
+    uint32 found;
+    uint32 n;
+
+    NvLog_GetStats(&st);
+    prev = (uint8)((st.activeSlot + SLOT_COUNT - 1u) % SLOT_COUNT);
+    (void)NvLog_ReadSlotHeader(prev, &hdr);
+    (void)NvLog_ScanSlot(prev, &scan);
+
+    found = prv_NvCountMarkers(prev, 1u, NVLOG_ARM_TAG, 2u, hdr.bootCounter, &inOrder);
+    if (found == 0u)
+    {
+        Debug_Printf("[TEST:NVLOG_VERIFY] SKIP: no armed markers in slot %u "
+                     "(run selftest nvlog-arm, then reset)\r\n", (unsigned)prev);
+        return SELFTEST_SKIP;
+    }
+    for (n = 0u; n < scan.used; n++)
+    {
+        if ((NvLog_ReadRecord(prev, n, &evt) == NVLOG_REC_VALID) &&
+            (evt.eventType == NVLOG_EVT_MARKER) && (evt.data[1] == NVLOG_ARM_TAG))
+        {
+            expectClean = (evt.data[3] == 0u);
+            break;
+        }
+    }
+
+    Debug_Printf("[TEST:NVLOG_VERIFY] slot %u boot %u: markers=%u/%u last=0x%02X "
+                 "valid=%u corrupt=%u, expecting %s\r\n",
+                 (unsigned)prev, (unsigned)hdr.bootCounter, (unsigned)found,
+                 (unsigned)NVLOG_ARM_COUNT, (unsigned)scan.lastType,
+                 (unsigned)scan.valid, (unsigned)scan.corrupt,
+                 expectClean ? "CLEAN" : "UNCLEAN");
+
+    if ((found != NVLOG_ARM_COUNT) || !inOrder)
+    {
+        err++;
+        Debug_Print("    FAIL: armed markers missing or out of order\r\n");
+    }
+    if (expectClean != (boolean)(scan.lastType == NVLOG_EVT_SLOT_SEALED))
+    {
+        err++;
+        Debug_Print("    FAIL: clean/crash verdict does not match how it was armed\r\n");
+    }
+    if (expectClean && (hdr.sealMagic != NVLOG_SLOT_SEALED))
+    {
+        err++;
+        Debug_Print("    FAIL: header seal fields missing\r\n");
+    }
+
+    Debug_Printf("[TEST:NVLOG_VERIFY] %s\r\n", prv_Result(err));
     return err;
 }
 
@@ -1824,6 +1974,15 @@ void SelfTest_CliDispatch(const char *args)
         SelfTest_UsbPdLive();
     else if (prv_StrEq(args, "handoff"))
         SelfTest_UsbPdHandoff();
+    else if (prv_StrEq(args, "nvlog"))
+        SelfTest_NvLogStress();
+    else if (prv_StrEq(args, "nvlog-arm"))
+        SelfTest_NvLogArm(TRUE);
+    else if (prv_StrEq(args, "nvlog-arm-crash"))
+        SelfTest_NvLogArm(FALSE);
+    else if (prv_StrEq(args, "nvlog-verify"))
+        SelfTest_NvLogVerify();
     else
-        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff]\r\n");
+        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff"
+                    "|nvlog|nvlog-arm|nvlog-arm-crash|nvlog-verify]\r\n");
 }

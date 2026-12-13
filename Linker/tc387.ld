@@ -145,9 +145,10 @@ RESET = LCF_STARTPTR_NC_CPU0;
  * inside the 4 MB window; the ASSERTs after MEMORY enforce this.
  *
  * Non-PFlash dependencies for swap and configuration data:
- *   dfls0 (DFlash0, 0xAF000000): no sections are linked here.  The firmware
- *     uses the first 256 KB (DFlash.h): SOTA metadata 4 KB, NvLog 128 KB,
- *     USB-C config 16 KB, reserved 108 KB.
+ *   dfls0 (DFlash0, 0xAF000000): no sections are linked here.  The TC387
+ *     has 512 KB of DFlash0 (the 1M region length is the family maximum).
+ *     The firmware uses 148 KB (DFlash.h): SOTA metadata 4 KB, NvLog
+ *     128 KB, USB-C config 16 KB.  DFlash1 is reserved.
  *   ucb (0xAF400000): BMHD ORIG/COPY are linked below.  UCB_SWAP ORIG at
  *     0xAF402E00 and COPY at 0xAF403E00 hold the 16 swap entries; they are
  *     provisioned by tools/gen_ucb_swap.py and written at run time by Swap.c,

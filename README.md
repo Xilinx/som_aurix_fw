@@ -75,7 +75,7 @@ build prints `Fault injection:  OFF` and has no `fault` command.
 
 - **Multicore architecture** — CPU0/1/2/3 with LMU-based IPC, per-core peripheral ownership, TLF WDT handover
 - **Over-the-Air firmware update (SOTA)** — PFlash A/B bank swap, UART transfer protocol, CRC-32 integrity, 3-retry rollback
-- **NV event logging** — DFlash crash recorder with 4 rotating slots, survives power loss
+- **NV event logging** — DFlash crash recorder with 4 rotating slots; earlier boots' slots are kept across power loss
 - **FuSa SPI slave** — 96-register status map readable by carrier safety controller
 - **Debug CLI** — 20+ interactive commands over UART
 - **Self-test suite** — comprehensive validation of CRC, SOTA, Swap, FusaSPI, USB PD proxy, HPD, topology config
@@ -286,7 +286,7 @@ PFlash A/B bank management with UART-based transfer protocol:
 - **Recovery mode:** RSTBTN# held at boot enters dedicated update loop without starting the Ryzen
 - **Python upload script:** `aurix_update.py` (pyserial) for pushing firmware from Ryzen or external PC
 
-**Memory map (FW-MGMT-05).** Physical non-cached addresses; the authoritative copies are the comments in `Linker/tc387.ld`, `PFlash.h`, `DFlash.h` and `Swap.h`.
+**Memory map.** Physical non-cached addresses; the authoritative copies are the comments in `Linker/tc387.ld`, `PFlash.h`, `DFlash.h` and `Swap.h`.
 
 | Area | Address | Size | Use |
 |---|---|---|---|
@@ -296,7 +296,8 @@ PFlash A/B bank management with UART-based transfer protocol:
 | DFlash0 SOTA metadata | 0xAF000000 | 4 KB | Pending flag, boot counter, image CRC, active bank |
 | DFlash0 NvLog | 0xAF001000 | 128 KB | 4 × 32 KB crash/event slots |
 | DFlash0 USB-C config | 0xAF021000 | 16 KB | Carrier USB-C topology |
-| DFlash0 reserved | 0xAF025000 | 108 KB | — |
+| DFlash0 free | 0xAF025000 – 0xAF07FFFF | 364 KB | Unused (DFlash0 is 512 KB on the TC387) |
+| DFlash1 | — | — | Reserved for future use, not touched |
 | UCB BMHD ORIG / COPY | 0xAF400000 / 0xAF401000 | — | Boot mode headers (linked) |
 | UCB_SWAP ORIG / COPY | 0xAF402E00 / 0xAF403E00 | 16 entries each | A/B swap markers (written by `Swap.c`) |
 
@@ -308,12 +309,12 @@ PFlash A/B bank management with UART-based transfer protocol:
 
 ### 20. NV Event Logging (NvLog) (v0.2)
 Persistent crash/event recorder in DFlash:
-- 4 × 32KB rotating slots in DFlash0
+- 4 × 32KB rotating slots in DFlash0, one slot per AURIX boot
 - 32-byte event records with XOR checksum
 - RAM ring buffer (32 events) with periodic flush (5 s) and seal-on-shutdown
 - Severity-≥ERROR events flush immediately
-- Append-only design: count reconstructed by scanning at init
-- Survives power loss — validated across 187+ boots on eval, 8+ boots on SoM
+- Append-only: a slot is erased only when it is reused, sealing appends a SEALED record, and readers count records by scanning
+- Boot-time init and slot rotation exercised across 187+ boots on eval and 8+ on SoM. Reading back a sealed slot is covered by `selftest nvlog` and, across a real reset, `selftest nvlog-arm` / `nvlog-verify`
 
 ### 21. FuSa SPI Slave Register Map (v0.2)
 QSPI3 slave on P2.4/5/6/7 (CS/MISO/MOSI/CLK), ALERT on P2.0:

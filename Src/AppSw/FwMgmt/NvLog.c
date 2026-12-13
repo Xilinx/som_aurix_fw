@@ -15,10 +15,18 @@
 /*  Internal constants                                                */
 /* ================================================================== */
 
-
-
 /* Byte offset within a slot where events start (after header) */
 #define EVENTS_OFFSET       HEADER_SIZE
+
+/* Header pages for the two-step write (see NvLog.h). */
+#define HDR_OFS_COUNT       8u      /* eventCount, sealMagic        */
+#define HDR_OFS_SEALTIME    16u     /* sealTimestamp, shutdownType  */
+
+/* BOOT event payload: data[1] previous slot, data[2] how it ended */
+#define NVLOG_PREV_NONE         0xFFu
+#define NVLOG_VERDICT_UNCLEAN   0u
+#define NVLOG_VERDICT_CLEAN     1u
+#define NVLOG_VERDICT_EMPTY     2u
 
 /* ================================================================== */
 /*  Driver state                                                      */
@@ -27,9 +35,9 @@
 static boolean          s_initialised   = FALSE;
 static uint8            s_activeSlot    = 0u;
 static uint32           s_bootCounter   = 0u;
-static uint32           s_writeOffset   = 0u;   /* Byte offset into active slot for next event */
-static uint32           s_eventsInSlot  = 0u;   /* Events written to DFlash in active slot */
+static uint32           s_eventsInSlot  = 0u;   /* Record positions used in active slot */
 static uint8            s_seqNum        = 0u;
+static boolean          s_hdrSealed     = FALSE; /* header seal pages programmed */
 
 /* RAM event buffer (ring) */
 static NvLog_Event_t    s_ramBuf[NVLOG_RAM_BUF_COUNT];
@@ -57,7 +65,7 @@ static uint32 prv_SlotAddr(uint8 slotIdx)
     return DFLASH_CRASHLOG_ADDR + ((uint32)slotIdx * SLOT_SIZE);
 }
 
-/** Compute XOR checksum over the first 28 bytes of an event. */
+/** XOR of every 32-bit word of the record except the checksum itself. */
 static uint32 prv_Checksum(const NvLog_Event_t *pEvt)
 {
     const uint32 *w = (const uint32 *)pEvt;
@@ -79,21 +87,47 @@ static NvLog_Status_t prv_ReadSlotHeader(uint8 slotIdx, NvLog_SlotHeader_t *pHdr
     return (ds == DFLASH_OK) ? NVLOG_OK : NVLOG_ERR_DFLASH;
 }
 
-/** Write a slot header to DFlash (erase the first sector, write header). */
-static NvLog_Status_t prv_WriteSlotHeader(uint8 slotIdx, const NvLog_SlotHeader_t *pHdr)
+/** Program header bytes 0-7 (magic, boot counter) of a freshly erased slot. */
+static NvLog_Status_t prv_WriteHeaderBoot(uint8 slotIdx, uint32 bootCounter)
 {
-    uint32 addr = prv_SlotAddr(slotIdx);
-    DFlash_Status_t ds;
-
-    /* Erase the first sector of the slot to update the header */
-    ds = DFlash_EraseSectors(addr, 1u);
-    if (ds != DFLASH_OK) return NVLOG_ERR_DFLASH;
-
-    ds = DFlash_Write(addr, pHdr, HEADER_SIZE);
+    uint32 page[2] = { NVLOG_SLOT_MAGIC, bootCounter };
+    DFlash_Status_t ds = DFlash_Write(prv_SlotAddr(slotIdx), page, sizeof(page));
     return (ds == DFLASH_OK) ? NVLOG_OK : NVLOG_ERR_DFLASH;
 }
 
-/** Erase all sectors in a slot. */
+/**
+ * Program the header seal fields, once per slot: bytes 16-23 first, then
+ * bytes 8-15 (with the seal magic) in a separate call, so the magic is
+ * the last thing written.  Pages that already hold data are left alone.
+ */
+static NvLog_Status_t prv_WriteHeaderSeal(uint8 shutdownType, uint32 sealMs)
+{
+    uint32 base = prv_SlotAddr(s_activeSlot);
+    uint32 cur[4];
+    uint32 timePage[2];
+    uint32 countPage[2];
+
+    if (s_hdrSealed) return NVLOG_OK;
+    s_hdrSealed = TRUE;     /* a failed program is not retried on the same page */
+
+    if (DFlash_Read(base + HDR_OFS_COUNT, cur, sizeof(cur)) != DFLASH_OK)
+        return NVLOG_ERR_DFLASH;
+    if ((cur[0] | cur[1] | cur[2] | cur[3]) != 0u)
+        return NVLOG_OK;
+
+    timePage[0]  = sealMs;
+    timePage[1]  = (uint32)shutdownType;
+    countPage[0] = s_eventsInSlot;
+    countPage[1] = NVLOG_SLOT_SEALED;
+
+    if (DFlash_Write(base + HDR_OFS_SEALTIME, timePage, sizeof(timePage)) != DFLASH_OK)
+        return NVLOG_ERR_DFLASH;
+    if (DFlash_Write(base + HDR_OFS_COUNT, countPage, sizeof(countPage)) != DFLASH_OK)
+        return NVLOG_ERR_DFLASH;
+    return NVLOG_OK;
+}
+
+/** Erase all sectors in a slot (one multi-sector command). */
 static NvLog_Status_t prv_EraseSlot(uint8 slotIdx)
 {
     uint32 addr = prv_SlotAddr(slotIdx);
@@ -127,6 +161,7 @@ static void prv_BuildEvent(NvLog_Event_t *pEvt, uint8 eventType, uint8 source,
         pEvt->data[3] = 0u;
     }
 
+    pEvt->reserved = 0u;
     pEvt->checksum = prv_Checksum(pEvt);
 }
 
@@ -141,28 +176,109 @@ static const char *prv_EventName(uint8 evt)
         case NVLOG_EVT_SHUTDOWN_WDT:      return "SHUT_WDT";
         case NVLOG_EVT_SHUTDOWN_FAULT:    return "SHUT_FAULT";
         case NVLOG_EVT_SHUTDOWN_THERMAL:  return "SHUT_THERM";
+        case NVLOG_EVT_SHUTDOWN_OPERATOR: return "SHUT_OPER";
         case NVLOG_EVT_STATE_CHANGE:      return "STATE";
         case NVLOG_EVT_RESET_COLD:        return "RST_COLD";
         case NVLOG_EVT_RESET_WARM:        return "RST_WARM";
+        case NVLOG_EVT_RESET_CF9:         return "RST_CF9";
         case NVLOG_EVT_FAULT_PG_TIMEOUT:  return "PG_TIMEOUT";
         case NVLOG_EVT_FAULT_PG_LOSS:     return "PG_LOSS";
         case NVLOG_EVT_FAULT_VOLTAGE:     return "VOLT_FAULT";
         case NVLOG_EVT_FAULT_THERMTRIP:   return "THERMTRIP";
+        case NVLOG_EVT_FAULT_BIOS:        return "BIOS_FAIL";
         case NVLOG_EVT_FAULT_RETRY:       return "RETRY";
         case NVLOG_EVT_FAULT_LATCHOFF:    return "LATCHOFF";
         case NVLOG_EVT_THERMAL_WARN:      return "THERM_WARN";
         case NVLOG_EVT_THERMAL_ERROR:     return "THERM_ERR";
         case NVLOG_EVT_THERMAL_CLEAR:     return "THERM_CLR";
+        case NVLOG_EVT_THERMAL_APML_FAIL: return "APML_FAIL";
         case NVLOG_EVT_PMIC_FAULT:        return "PMIC_FAULT";
         case NVLOG_EVT_PMIC_WDT_MISS:     return "PMIC_WDT";
         case NVLOG_EVT_PMIC_SAFE_STATE:   return "PMIC_SS";
+        case NVLOG_EVT_PMIC_STATE_CHANGE: return "PMIC_STATE";
         case NVLOG_EVT_USBPD_ATTACH:      return "PD_ATTACH";
         case NVLOG_EVT_USBPD_DETACH:      return "PD_DETACH";
+        case NVLOG_EVT_USBPD_CONTRACT:    return "PD_CONTRACT";
+        case NVLOG_EVT_USBPD_FAULT:       return "PD_FAULT";
+        case NVLOG_EVT_USBPD_HPD:         return "PD_HPD";
+        case NVLOG_EVT_MISC_RAPID_SHDN:   return "RAPID_SHDN";
+        case NVLOG_EVT_MISC_LID:          return "LID";
+        case NVLOG_EVT_MISC_TAMPER:       return "TAMPER";
+        case NVLOG_EVT_COMHPC_WDT:        return "COMHPC_WDT";
+        case NVLOG_EVT_FWUPDATE_START:    return "FWUP_START";
+        case NVLOG_EVT_FWUPDATE_OK:       return "FWUP_OK";
+        case NVLOG_EVT_FWUPDATE_FAIL:     return "FWUP_FAIL";
+        case NVLOG_EVT_SWAP_TABLE_RESET:  return "SWAP_RESET";
         case NVLOG_EVT_SLOT_SEALED:       return "SEALED";
+        case NVLOG_EVT_MARKER:            return "MARKER";
         default:                          return "UNKNOWN";
     }
 }
 
+static void prv_ReadEvent(uint8 slot, uint32 idx, NvLog_Event_t *evt)
+{
+    uint32 addr = prv_SlotAddr(slot) + NVLOG_HEADER_SIZE
+                + (idx * (uint32)sizeof(NvLog_Event_t));
+    (void)DFlash_Read(addr, evt, sizeof(NvLog_Event_t));
+}
+
+static boolean prv_IsBlank(const NvLog_Event_t *pEvt)
+{
+    const uint32 *w = (const uint32 *)pEvt;
+    uint32 i;
+    for (i = 0u; i < (sizeof(NvLog_Event_t) / 4u); i++)
+    {
+        if (w[i] != 0u) return FALSE;
+    }
+    return TRUE;
+}
+
+/* An erased record XORs to 0 and would pass the checksum, so a valid
+ * record must also have a non-zero type. */
+static NvLog_RecState_t prv_Classify(const NvLog_Event_t *pEvt)
+{
+    if (prv_IsBlank(pEvt))
+        return NVLOG_REC_BLANK;
+    if ((pEvt->eventType != 0u) && (pEvt->checksum == prv_Checksum(pEvt)))
+        return NVLOG_REC_VALID;
+    return NVLOG_REC_CORRUPT;
+}
+
+static void prv_Scan(uint8 slot, NvLog_SlotScan_t *pScan)
+{
+    uint32 n;
+    NvLog_Event_t evt;
+
+    pScan->used     = 0u;
+    pScan->valid    = 0u;
+    pScan->corrupt  = 0u;
+    pScan->lastType = 0u;
+
+    for (n = 0u; n < NVLOG_EVENTS_PER_SLOT; n++)
+    {
+        prv_ReadEvent(slot, n, &evt);
+        switch (prv_Classify(&evt))
+        {
+            case NVLOG_REC_BLANK:
+                pScan->used = n;
+                return;
+            case NVLOG_REC_VALID:
+                pScan->valid++;
+                pScan->lastType = evt.eventType;
+                break;
+            default:
+                pScan->corrupt++;
+                break;
+        }
+    }
+    pScan->used = n;
+}
+
+static const char *prv_Verdict(const NvLog_SlotScan_t *pScan)
+{
+    if (pScan->valid == 0u) return "EMPTY";
+    return (pScan->lastType == NVLOG_EVT_SLOT_SEALED) ? "CLEAN" : "UNCLEAN";
+}
 
 static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
 {
@@ -177,38 +293,18 @@ static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
     if (DFlash_Write(addr, evt, sizeof(NvLog_Event_t)) != DFLASH_OK)
     {
         uint32 peek[2];
-        DFlash_Read(addr, peek, 8u);      /* same mechanism as header read */
+        DFlash_Read(addr, peek, 8u);
         Debug_Printf("[NVLOG] wr fail: slot=%u n=%u addr=%08X flash=%08X %08X\r\n",
                      (unsigned)s_activeSlot, (unsigned)s_eventsInSlot,
                      (unsigned)addr, (unsigned)peek[0], (unsigned)peek[1]);
+        /* The record may be partly programmed: skip it, the retry goes
+         * to the next position.  Readers report it as corrupt. */
+        s_eventsInSlot++;
         return NVLOG_ERR_DFLASH;
     }
 
-    s_eventsInSlot++;               /* sole cursor, advances on success only */
+    s_eventsInSlot++;
     return NVLOG_OK;
-}
-
-static void prv_ReadEvent(uint8 slot, uint32 idx, NvLog_Event_t *evt)
-{
-    uint32 addr = prv_SlotAddr(slot) + NVLOG_HEADER_SIZE
-                + (idx * (uint32)sizeof(NvLog_Event_t));
-    /* same read mechanism as prv_ReadSlotHeader — DFlash_Read or
-     * direct memcpy from the mapped address, whichever that uses */
-    (void)DFlash_Read(addr, evt, sizeof(NvLog_Event_t));
-}
-
-static uint32 prv_CountEventsInSlot(uint8 slot)
-{
-    uint32 n;
-    for (n = 0u; n < NVLOG_EVENTS_PER_SLOT; n++)
-    {
-        NvLog_Event_t evt;
-        prv_ReadEvent(slot, n, &evt);
-        if (evt.eventType == 0u)
-            break;                       /* first blank record */
-        /* optional: verify checksum; stop on corrupt too */
-    }
-    return n;
 }
 
 /* ================================================================== */
@@ -222,6 +318,7 @@ NvLog_Status_t NvLog_Init(void)
     uint8  bestSlot    = 0u;
     boolean foundValid = FALSE;
     uint8  i;
+    uint32 bootData[4] = { 0u, NVLOG_PREV_NONE, NVLOG_VERDICT_EMPTY, 0u };
 
     Debug_Print("[NVLOG] Init: scanning slots...\r\n");
 
@@ -232,10 +329,9 @@ NvLog_Status_t NvLog_Init(void)
         {
             if (hdr.magic == NVLOG_SLOT_MAGIC)
             {
-                Debug_Printf("[NVLOG]   Slot %u: boot=%u events=%u %s\r\n",
+                Debug_Printf("[NVLOG]   Slot %u: boot=%u%s\r\n",
                              (unsigned)i, (unsigned)hdr.bootCounter,
-                             (unsigned)hdr.eventCount,
-                             (hdr.sealMagic == NVLOG_SLOT_SEALED) ? "SEALED" : "ACTIVE");
+                             (hdr.sealMagic == NVLOG_SLOT_SEALED) ? " (header sealed)" : "");
 
                 if (hdr.bootCounter >= highestBoot)
                 {
@@ -258,25 +354,20 @@ NvLog_Status_t NvLog_Init(void)
 
     if (foundValid)
     {
-        /* Check if the best slot was sealed — if so, advance to next */
-        prv_ReadSlotHeader(bestSlot, &hdr);
-        if (hdr.sealMagic == NVLOG_SLOT_SEALED)
-        {
-            s_activeSlot = (bestSlot + 1u) % SLOT_COUNT;
-            s_bootCounter = highestBoot + 1u;
-            Debug_Printf("[NVLOG] Last slot %u was sealed, advancing to %u\r\n",
-                         (unsigned)bestSlot, (unsigned)s_activeSlot);
-        }
-        else
-        {
-            /* Unsealed slot with the highest boot counter —
-             * previous boot didn't shut down cleanly.
-             * Seal it and advance. */
-            s_activeSlot = (bestSlot + 1u) % SLOT_COUNT;
-            s_bootCounter = highestBoot + 1u;
-            Debug_Printf("[NVLOG] Slot %u was not sealed (crash?), advancing to %u\r\n",
-                         (unsigned)bestSlot, (unsigned)s_activeSlot);
-        }
+        NvLog_SlotScan_t prev;
+
+        prv_Scan(bestSlot, &prev);
+        bootData[1] = bestSlot;
+        bootData[2] = (prev.valid == 0u) ? NVLOG_VERDICT_EMPTY
+                    : (prev.lastType == NVLOG_EVT_SLOT_SEALED) ? NVLOG_VERDICT_CLEAN
+                                                               : NVLOG_VERDICT_UNCLEAN;
+        bootData[3] = prev.valid;
+        Debug_Printf("[NVLOG] Previous boot (slot %u): %s, %u events%s\r\n",
+                     (unsigned)bestSlot, prv_Verdict(&prev), (unsigned)prev.valid,
+                     (prev.corrupt != 0u) ? ", has corrupt records" : "");
+
+        s_activeSlot  = (bestSlot + 1u) % SLOT_COUNT;
+        s_bootCounter = highestBoot + 1u;
     }
     else
     {
@@ -286,33 +377,21 @@ NvLog_Status_t NvLog_Init(void)
         Debug_Print("[NVLOG] No valid slots found, starting fresh at slot 0\r\n");
     }
 
-    /* Erase the new active slot */
+    /* Erase the whole new slot, then program only the boot half of the header */
     Debug_Printf("[NVLOG] Erasing slot %u...\r\n", (unsigned)s_activeSlot);
     if (prv_EraseSlot(s_activeSlot) != NVLOG_OK)
     {
         Debug_Print("[NVLOG] ERROR: failed to erase active slot\r\n");
         return NVLOG_ERR_DFLASH;
     }
-
-    /* Write the header for the new active slot */
+    if (prv_WriteHeaderBoot(s_activeSlot, s_bootCounter) != NVLOG_OK)
     {
-        NvLog_SlotHeader_t newHdr;
-        memset(&newHdr, 0, sizeof(newHdr));
-        newHdr.magic       = NVLOG_SLOT_MAGIC;
-        newHdr.bootCounter = s_bootCounter;
-        newHdr.eventCount  = 0u;
-        newHdr.sealMagic   = 0u;
-
-        if (prv_WriteSlotHeader(s_activeSlot, &newHdr) != NVLOG_OK)
-        {
-            Debug_Print("[NVLOG] ERROR: failed to write slot header\r\n");
-            return NVLOG_ERR_DFLASH;
-        }
+        Debug_Print("[NVLOG] ERROR: failed to write slot header\r\n");
+        return NVLOG_ERR_DFLASH;
     }
 
-    /* Set the write offset past the header */
-    s_writeOffset  = EVENTS_OFFSET;
     s_eventsInSlot = 0u;
+    s_hdrSealed    = FALSE;
     s_ramHead      = 0u;
     s_ramCount     = 0u;
     s_seqNum       = 0u;
@@ -326,9 +405,9 @@ NvLog_Status_t NvLog_Init(void)
     Debug_Printf("[NVLOG] Active: slot %u, boot #%u\r\n",
                  (unsigned)s_activeSlot, (unsigned)s_bootCounter);
 
-    /* Log the boot event */
-    NvLog_WriteU32(NVLOG_EVT_BOOT, NVLOG_SRC_SYSTEM, NVLOG_SEV_INFO,
-                   s_bootCounter);
+    /* BOOT: data = boot counter, previous slot, how it ended, its event count */
+    bootData[0] = s_bootCounter;
+    NvLog_Write(NVLOG_EVT_BOOT, NVLOG_SRC_SYSTEM, NVLOG_SEV_INFO, bootData);
 
     return NVLOG_OK;
 }
@@ -439,8 +518,8 @@ NvLog_Status_t NvLog_Flush(void)
     }
     else if (status != NVLOG_OK)
     {
-        /* Transient/unknown write error: retain the failed event and
-         * everything after it; retry on the next Flush. */
+        /* Write error: retain the failed event and everything after it;
+         * the retry lands on the next record position. */
         s_ramCount -= written;              /* survivors stay; head unchanged,
                                              * so tail recomputes correctly
                                              * next call                     */
@@ -469,12 +548,6 @@ NvLog_Status_t NvLog_Flush(void)
         s_retryCount = 0u;
     }
 
-    /* NOTE: no slot-header rewrite. eventCount in flash is dead — the
-     * on-flash count is reconstructed by prv_CountEventsInSlot() at
-     * init, and s_eventsInSlot (advanced inside prv_WriteEventToDFlash
-     * on success only) is authoritative at runtime. Sealing is an
-     * appended NVLOG_EVT_SLOT_SEALED record, not a header field.       */
-
     s_flushCount++;
     s_lastFlushMs = Stm_GetTimeMs();
 
@@ -500,50 +573,45 @@ void NvLog_Run(void)
 
 NvLog_Status_t NvLog_SealSlot(uint8 shutdownType)
 {
-    NvLog_SlotHeader_t hdr;
-    uint8 nextSlot;
+    NvLog_Status_t status;
+    uint32 sealMs;
 
     if (!s_initialised) return NVLOG_ERR_NOT_INIT;
 
     /* Flush any remaining RAM events */
-    NvLog_Flush();
+    (void)NvLog_Flush();
+    sealMs = Stm_GetTimeMs();
 
-    /* Write the seal event as the last entry */
+    /* SEALED record: data = shutdown type, positions used before it */
     {
         uint32 data[4] = { (uint32)shutdownType, s_eventsInSlot, 0u, 0u };
         NvLog_Event_t sealEvt;
         prv_BuildEvent(&sealEvt, NVLOG_EVT_SLOT_SEALED, NVLOG_SRC_SYSTEM,
                        NVLOG_SEV_INFO, data);
-        prv_WriteEventToDFlash(&sealEvt);
+        status = prv_WriteEventToDFlash(&sealEvt);
+        if (status == NVLOG_ERR_DFLASH)
+        {
+            status = prv_WriteEventToDFlash(&sealEvt);   /* next position */
+        }
     }
 
-    /* Update the slot header with seal info */
-    if (prv_ReadSlotHeader(s_activeSlot, &hdr) == NVLOG_OK)
+    if (prv_WriteHeaderSeal(shutdownType, sealMs) != NVLOG_OK)
     {
-        hdr.eventCount    = s_eventsInSlot;
-        hdr.sealMagic     = NVLOG_SLOT_SEALED;
-        hdr.sealTimestamp  = Stm_GetTimeMs();
-        hdr.shutdownType   = (uint32)shutdownType;
-        prv_WriteSlotHeader(s_activeSlot, &hdr);
+        status = NVLOG_ERR_DFLASH;
     }
 
-    Debug_Printf("[NVLOG] Slot %u sealed (%u events)\r\n",
-                 (unsigned)s_activeSlot, (unsigned)s_eventsInSlot);
-
-    /* Pre-erase the next slot so it's ready on next boot */
-    nextSlot = (s_activeSlot + 1u) % SLOT_COUNT;
-    prv_EraseSlot(nextSlot);
-
-    return NVLOG_OK;
+    Debug_Printf("[NVLOG] Slot %u sealed (%u records)%s\r\n",
+                 (unsigned)s_activeSlot, (unsigned)s_eventsInSlot,
+                 (status == NVLOG_OK) ? "" : " - write error");
+    return status;
 }
 
 NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
                               uint32 maxEvents, uint32 *pCount)
 {
     NvLog_SlotHeader_t hdr;
-    uint32 addr;
-    uint32 toRead;
-    uint32 i;
+    uint32 n;
+    uint32 got = 0u;
 
     if (slotIdx >= SLOT_COUNT) return NVLOG_ERR_PARAM;
     if (pEvents == NULL_PTR || pCount == NULL_PTR) return NVLOG_ERR_PARAM;
@@ -556,27 +624,40 @@ NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
     if (hdr.magic != NVLOG_SLOT_MAGIC)
         return NVLOG_OK;  /* Empty slot, count=0 */
 
-    toRead = (hdr.eventCount < maxEvents) ? hdr.eventCount : maxEvents;
-    addr = prv_SlotAddr(slotIdx) + EVENTS_OFFSET;
-
-    for (i = 0u; i < toRead; i++)
+    for (n = 0u; (n < NVLOG_EVENTS_PER_SLOT) && (got < maxEvents); n++)
     {
-        DFlash_Status_t ds = DFlash_Read(addr + (i * EVENT_SIZE),
-                                         &pEvents[i], EVENT_SIZE);
-        if (ds != DFLASH_OK)
-            return NVLOG_ERR_DFLASH;
-
-        /* Verify checksum */
-        if (pEvents[i].checksum != prv_Checksum(&pEvents[i]))
-        {
-            /* Corrupted event — stop here */
-            *pCount = i;
-            return NVLOG_OK;
-        }
+        NvLog_RecState_t st;
+        prv_ReadEvent(slotIdx, n, &pEvents[got]);
+        st = prv_Classify(&pEvents[got]);
+        if (st == NVLOG_REC_BLANK)
+            break;
+        if (st == NVLOG_REC_VALID)
+            got++;
     }
 
-    *pCount = toRead;
+    *pCount = got;
     return NVLOG_OK;
+}
+
+NvLog_RecState_t NvLog_ReadRecord(uint8 slotIdx, uint32 idx, NvLog_Event_t *pEvt)
+{
+    if ((slotIdx >= SLOT_COUNT) || (idx >= NVLOG_EVENTS_PER_SLOT) || (pEvt == NULL_PTR))
+        return NVLOG_REC_BLANK;
+    prv_ReadEvent(slotIdx, idx, pEvt);
+    return prv_Classify(pEvt);
+}
+
+NvLog_Status_t NvLog_ScanSlot(uint8 slotIdx, NvLog_SlotScan_t *pScan)
+{
+    if ((slotIdx >= SLOT_COUNT) || (pScan == NULL_PTR)) return NVLOG_ERR_PARAM;
+    prv_Scan(slotIdx, pScan);
+    return NVLOG_OK;
+}
+
+NvLog_Status_t NvLog_ReadSlotHeader(uint8 slotIdx, NvLog_SlotHeader_t *pHdr)
+{
+    if ((slotIdx >= SLOT_COUNT) || (pHdr == NULL_PTR)) return NVLOG_ERR_PARAM;
+    return prv_ReadSlotHeader(slotIdx, pHdr);
 }
 
 void NvLog_GetStats(NvLog_Stats_t *pStats)
@@ -604,15 +685,16 @@ void NvLog_DumpSlotInfo(void)
     {
         if (prv_ReadSlotHeader(i, &hdr) == NVLOG_OK && hdr.magic == NVLOG_SLOT_MAGIC)
         {
-            uint32 evCount = (i == s_activeSlot)
-                           ? s_eventsInSlot
-                           : prv_CountEventsInSlot(i);
+            NvLog_SlotScan_t scan;
+            prv_Scan(i, &scan);
 
-            Debug_Printf("[NVLOG] Slot %u: boot=%u events=%u %s%s\r\n",
+            Debug_Printf("[NVLOG] Slot %u: boot=%u events=%u corrupt=%u %s%s%s\r\n",
                          (unsigned)i,
                          (unsigned)hdr.bootCounter,
-                         (unsigned)evCount,
-                         (hdr.sealMagic == NVLOG_SLOT_SEALED) ? "SEALED" : "OPEN",
+                         (unsigned)scan.valid,
+                         (unsigned)scan.corrupt,
+                         (i == s_activeSlot) ? "OPEN" : prv_Verdict(&scan),
+                         (hdr.sealMagic == NVLOG_SLOT_SEALED) ? " hdr-sealed" : "",
                          (i == s_activeSlot) ? " <-- ACTIVE" : "");
         }
         else
@@ -630,6 +712,11 @@ void NvLog_DumpSlotInfo(void)
 
 void NvLog_DumpRecent(uint8 slot, uint32 count)
 {
+    NvLog_SlotScan_t scan;
+    NvLog_SlotHeader_t hdr;
+    uint32 start;
+    uint32 i;
+
     if (!s_initialised) { Debug_Print("[NVLOG] not init\r\n"); return; }
 
     if (slot == NVLOG_SLOT_ACTIVE)
@@ -637,29 +724,26 @@ void NvLog_DumpRecent(uint8 slot, uint32 count)
     if (slot >= SLOT_COUNT)
         { Debug_Print("[NVLOG] bad slot\r\n"); return; }
 
-    uint32 total = (slot == s_activeSlot) ? s_eventsInSlot
-                                          : prv_CountEventsInSlot(slot);
-    if (total == 0u)
+    prv_Scan(slot, &scan);
+    if (scan.used == 0u)
     {
         Debug_Printf("[NVLOG] Slot %u: no events\r\n", (unsigned)slot);
         return;
     }
-    if (count > total) count = total;
-    uint32 start = total - count;
+    if (count > scan.used) count = scan.used;
+    start = scan.used - count;
 
-    {
-        NvLog_SlotHeader_t hdr;
-        (void)prv_ReadSlotHeader(slot, &hdr);
-        Debug_Printf("[NVLOG] Last %u events (slot %u, boot %u):\r\n",
-                     (unsigned)count, (unsigned)slot, (unsigned)hdr.bootCounter);
-    }
+    (void)prv_ReadSlotHeader(slot, &hdr);
+    Debug_Printf("[NVLOG] Last %u records (slot %u, boot %u, %s):\r\n",
+                 (unsigned)count, (unsigned)slot, (unsigned)hdr.bootCounter,
+                 (slot == s_activeSlot) ? "OPEN" : prv_Verdict(&scan));
 
-    for (uint32 i = start; i < total; i++)
+    for (i = start; i < scan.used; i++)
     {
         NvLog_Event_t evt;
         prv_ReadEvent(slot, i, &evt);
 
-        if (evt.checksum != prv_Checksum(&evt))
+        if (prv_Classify(&evt) != NVLOG_REC_VALID)
         {
             Debug_Printf("[NVLOG]   #%u: CORRUPTED\r\n", (unsigned)i);
             continue;
