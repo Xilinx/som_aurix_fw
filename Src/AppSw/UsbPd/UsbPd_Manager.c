@@ -276,6 +276,17 @@ static void prv_HandleMessage(uint8 devIdx, const Cypd_Event_t *ev)
                          name, Cypd_EventName(ev->code), ev->code);
             break;
 
+        /* Log only; the EC takes no action on either. */
+        case HPI_EVT_SOURCE_DISABLED:
+            Debug_Printf("[USBPD %s] 0x9D SOURCE_DISABLED - no PD contract "
+                         "established\r\n", name);
+            break;
+
+        case HPI_EVT_ALT_MODE:
+            Debug_Printf("[USBPD %s] 0xB0 alt-mode event (dataLen=%u)\r\n",
+                         name, (unsigned)ev->dataLen);
+            break;
+
         /* AMD embedded event 0xE0: APU alt-mode request. Phase 3 drives the
          * PD-to-EC hand-off state machine (payload read + APU stub + busy). */
         case HPI_EVT_AMD_APU_REQUEST:

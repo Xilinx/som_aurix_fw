@@ -13,7 +13,7 @@
  *                  b3 MailBox_Int, b2 I2C_Transfer_Error_int,
  *                  b1 Command_Complete_Int, b0 PHY_Crossbar_State_Changes_Int
  *   Type-3 read  : cmd 80h -> 3 bytes, clears the port/status interrupt
- *                  byte0 b7:1 USB_PD_Status (b5 = Crossbar Ready), b0 Error
+ *                  byte0 b7:1 USB_PD_Status (b6 = Crossbar Ready), b0 Error
  *                  byte1 b7:6 Port0 status, b5:0 Port0 control echo
  *                  byte2 b7:6 Port1 status, b5:0 Port1 control echo
  *                  status 00 in progress, 01 complete, 10 timeout
@@ -44,7 +44,7 @@
 #define APU_INT_CROSSBAR_CHANGE     (1u << 0)
 #define APU_INT_PORT_STATUS_MASK    0x07u   /* sources cleared by Type-3 */
 
-#define APU_T3_CROSSBAR_READY       (1u << 5)   /* byte0, USB_PD_Status[5] */
+#define APU_T3_CROSSBAR_READY       (1u << 6)   /* byte0 b6 (0x40), per AMD */
 #define APU_T3_ERROR                (1u << 0)   /* byte0 */
 
 #define APU_CMD_ST_IN_PROGRESS      0u
@@ -74,7 +74,7 @@ typedef struct
     uint8   t3[APU_TYPE3_LEN];
     uint8   cmdStatus;              /* for the requested Index (00..11)    */
     boolean error;                  /* Type-3 byte0 b0                     */
-    boolean crossbarReady;          /* Type-5 b7, or Type-3 USB_PD_Status[5] */
+    boolean crossbarReady;          /* Type-3 byte0 b6 (the write gate)    */
 } UsbPd_ApuStatus_t;
 
 /** Per-target diagnostic counters. */
@@ -97,7 +97,8 @@ uint8 UsbPd_ApuIf_Addr(uint8 devIdx);
 /** @brief Type-1 write of exactly 5 bytes to the target for @p devIdx. */
 I2c_Status_t UsbPd_ApuIf_WriteType1(uint8 devIdx, const uint8 *payload5);
 
-/** @brief Type-5 read (interrupt status). Updates the crossbar mirror. */
+/** @brief Type-5 read (interrupt status). Does not touch the crossbar mirror:
+ *         Type-5 b7 is only a hint to re-read Type-3. */
 I2c_Status_t UsbPd_ApuIf_ReadIntStatus(uint8 devIdx, uint8 *pStatus);
 
 /** @brief Type-3 read (USB PD and port status). Updates the crossbar mirror. */
@@ -105,7 +106,8 @@ I2c_Status_t UsbPd_ApuIf_ReadPortStatus(uint8 devIdx, uint8 *p3);
 
 /**
  * @brief Service the target for @p devIdx: Type-5 read, then a Type-3 read if
- *        any port/status source is set and a Type-4 read if the mailbox
+ *        any port/status source is set or Type-5 b7 disagrees with the
+ *        mirrored Type-3 crossbar bit, and a Type-4 read if the mailbox
  *        source is set, so USBC_PD_INT can de-assert.
  * @param index  Type-1 Index whose command status is decoded into @p out.
  */
@@ -120,8 +122,8 @@ boolean UsbPd_ApuIf_IntAsserted(void);
 
 /**
  * @brief Crossbar-Ready for @p devIdx as used by the write gate: the forced
- *        value if one is set, else a fresh Type-5 read of PHY_Crossbar_Status.
- *        Returns FALSE if the read fails.
+ *        value if one is set, else a fresh Type-3 read of byte0 b6. Type-5 b7
+ *        never opens the gate. Returns FALSE if the read fails.
  */
 boolean UsbPd_ApuIf_IsCrossbarReady(uint8 devIdx);
 

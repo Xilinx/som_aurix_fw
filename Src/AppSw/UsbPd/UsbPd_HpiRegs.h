@@ -73,16 +73,14 @@
 /*
  * AMD APU handoff sub-fields inside PORT_USER_REGS (port 0 base 0x1038).
  * Bytes 0-4 carry the 5-byte Type-1 payload; byte 5 is the MUX-busy flag.
- * Byte 6 (0x103E) is not used. Byte 7 (0x103F) is the EC result, written
- * before Busy is cleared. Bytes 8-23 remain reserved.
+ * Bytes 6-23 (0x103E..) are not allocated by the PD firmware: there is no
+ * result byte, Busy clear by the EC is the only completion signal.
  */
 #define HPI_REG_APU_DATA            0x1038u  /* 5-byte Type-1 payload       */
 #define HPI_REG_APU_MUX_BUSY        0x103Du  /* 1 = request pending         */
-#define HPI_REG_APU_RESULT          0x103Fu  /* EC result, 0 = OK           */
 
-/* EC result codes in byte 7. 0 = OK, non-zero = failed; the PD returns to
- * Safe on any non-zero value. The non-zero values are provisional until the
- * PD firmware table is agreed. */
+/* EC-internal hand-off result codes, used only for logs, counters and NvLog
+ * (never written to the PD). */
 #define HPI_APU_RESULT_OK           0x00u
 #define HPI_APU_RESULT_NAK          0x01u   /* APU target did not ACK       */
 #define HPI_APU_RESULT_TIMEOUT      0x02u   /* no Command Complete in time  */
@@ -137,6 +135,8 @@
 #define HPI_EVT_PD_CONTRACT         0x86u   /* PD contract negotiated        */
 #define HPI_EVT_DP_MODE_ENTERED     0x93u
 #define HPI_EVT_DP_STATUS_UPDATE    0x94u
+#define HPI_EVT_SOURCE_DISABLED     0x9Du   /* no PD contract established    */
+#define HPI_EVT_ALT_MODE            0xB0u   /* alt-mode event (EVENT_MASK b10) */
 
 /* ---- AMD project-specific embedded events (b7 = 1) ------------------- */
 /*  Defined in the AMD embedded spec, delivered on the port queue. These   */

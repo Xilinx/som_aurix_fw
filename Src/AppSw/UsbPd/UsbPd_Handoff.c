@@ -7,7 +7,7 @@
  *   IDLE -> PENDING --(P15.5 + Crossbar-Ready, APU free)--> APU_BUSY
  *   APU_BUSY --(Type-3 status 01)--> next step (main write after Safe) or done
  *   APU_BUSY --(status 10 / attempt timeout / NAK)--> RECOVERING -> PENDING
- *   done: write result (0x103F) then clear Busy (0x103D) -> IDLE
+ *   done: clear Busy (0x103D) -> IDLE (no result byte; EC-internal result)
  *
  * Only one APU command is in flight at a time across both ports, because
  * USBC_PD_INT is shared by the APU targets.
@@ -117,7 +117,7 @@ typedef struct
     uint32  rejects;
     uint32  apuOff;
     uint32  aborts;
-    uint32  resultWrFails;  /* result-byte (0x103F) write to the PD rejected */
+    uint32  busyWrFails;    /* Busy-clear (0x103D) write to the PD rejected */
 } UsbPd_HofPort_t;
 
 static UsbPd_HofPort_t      s_hof[CYPD_DEVICE_COUNT];
@@ -245,7 +245,10 @@ static const char *prv_CypdStName(Cypd_Status_t st)
     }
 }
 
-/* Result first, then Busy: the PD reads byte 7 when it sees Busy drop. */
+/* Busy clear (0x103D = 0) is the only completion signal: the PD has no result
+ * byte. The write status is the confirmation; a read-back is not, because the
+ * PD may already have set Busy again for its next request. The result stays
+ * EC-internal (log, counters, NvLog). */
 static void prv_ReportToPd(uint8 devIdx, uint8 result)
 {
     const char *name = prv_Name(devIdx);
@@ -254,60 +257,30 @@ static void prv_ReportToPd(uint8 devIdx, uint8 result)
 
     if (s_hof[devIdx].testBypass)
     {
-        Debug_Printf("[HOF %s] (injected) result %s, PD writes skipped\r\n",
+        Debug_Printf("[HOF %s] (injected) result %s, Busy clear skipped\r\n",
                      name, UsbPd_Handoff_ResultName(result));
         return;
     }
     if (!s_hof[devIdx].pdOwned)
     {
-        Debug_Printf("[HOF %s] result %s not reported: PD is not waiting "
-                     "(Busy not owned)\r\n", name, UsbPd_Handoff_ResultName(result));
+        Debug_Printf("[HOF %s] result %s: PD is not waiting (Busy not owned), "
+                     "nothing to clear\r\n", name, UsbPd_Handoff_ResultName(result));
         return;
-    }
-    wst = Cypd_HpiWrite(devIdx, HPI_REG_APU_RESULT, &result, 1u);
-    if (wst != CYPD_OK)
-    {
-        s_hof[devIdx].resultWrFails++;
-        Debug_Printf("[HOF %s] result write 0x103F FAILED: %s, PD resp=0x%02X "
-                     "(0xFF=none) (total %u)\r\n",
-                     name, prv_CypdStName(wst),
-                     (unsigned)Cypd_GetLastWriteResponse(devIdx),
-                     (unsigned)s_hof[devIdx].resultWrFails);
-        prv_NvFault(devIdx, 0x34u);
     }
     wst = Cypd_HpiWrite(devIdx, HPI_REG_APU_MUX_BUSY, &zero, 1u);
     if (wst != CYPD_OK)
     {
+        s_hof[devIdx].busyWrFails++;
         Debug_Printf("[HOF %s] busy-clear write FAILED: %s, PD resp=0x%02X "
-                     "(0xFF=none)\r\n", name, prv_CypdStName(wst),
-                     (unsigned)Cypd_GetLastWriteResponse(devIdx));
+                     "(0xFF=none) (total %u)\r\n", name, prv_CypdStName(wst),
+                     (unsigned)Cypd_GetLastWriteResponse(devIdx),
+                     (unsigned)s_hof[devIdx].busyWrFails);
         prv_NvFault(devIdx, 0x30u);
     }
     else
     {
-        Debug_Printf("[HOF %s] result 0x103F=%u (%s), busy cleared (0x103D=0)\r\n",
-                     name, (unsigned)result, UsbPd_Handoff_ResultName(result));
-    }
-
-    /* Readback: shows whether the PD actually holds what the EC wrote.
-     * Busy=1 here means either the PD re-armed it for a new request or the
-     * EC write to 0x103D did not stick; result != written means 0x103F is not
-     * EC-writable (or not the register the PD reads). */
-    {
-        uint8 rb[3] = { 0u, 0u, 0u };            /* 0x103D, 0x103E, 0x103F */
-        if (Cypd_HpiRead(devIdx, HPI_REG_APU_MUX_BUSY, rb, 3u) == CYPD_OK)
-        {
-            Debug_Printf("[HOF %s] readback: Busy(0x103D)=%u result(0x103F)=%u "
-                         "(wrote result=%u busy=0)%s%s\r\n",
-                         name, (unsigned)rb[0], (unsigned)rb[2],
-                         (unsigned)result,
-                         (rb[0] != 0u) ? "  <- Busy still 1" : "",
-                         (rb[2] != result) ? "  <- result not held" : "");
-        }
-        else
-        {
-            Debug_Printf("[HOF %s] readback of 0x103D..0x103F FAILED\r\n", name);
-        }
+        Debug_Printf("[HOF %s] busy cleared (0x103D=0), EC result %s\r\n",
+                     name, UsbPd_Handoff_ResultName(result));
     }
 }
 
@@ -1103,7 +1076,7 @@ static void prv_DecodePayload(uint8 devIdx, const uint8 *p)
 void UsbPd_Handoff_Capture(uint8 devIdx)
 {
     const char *name;
-    uint8 ur[8];    /* [0..4] payload, [5] busy, [6] unused, [7] result */
+    uint8 ur[6];    /* [0..4] payload, [5] busy */
     uint8 tcs = 0u;
     uint8 pd[4] = { 0u, 0u, 0u, 0u };
     uint8 alt = 0u;
@@ -1127,9 +1100,9 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
     else
     {
         Debug_Printf("[HOF %s]   USER_REGS 0x1038: payload=%02X %02X %02X %02X "
-                     "%02X  busy(0x103D)=%u  result(0x103F)=%u\r\n", name,
+                     "%02X  busy(0x103D)=%u\r\n", name,
                      ur[0], ur[1], ur[2], ur[3], ur[4],
-                     (unsigned)ur[5], (unsigned)ur[7]);
+                     (unsigned)ur[5]);
         prv_DecodePayload(devIdx, ur);
     }
 
@@ -1162,7 +1135,7 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
                  (unsigned)UsbPd_ApuIf_GetCrossbarMirror(devIdx),
                  (s_path == USBPD_APU_PATH_REAL) ? "real" : "stub");
     Debug_Printf("[HOF %s]   counters: req=%u ok=%u timeout=%u nak=%u reject=%u "
-                 "apuOff=%u abort=%u resWrFail=%u\r\n", name,
+                 "apuOff=%u abort=%u busyWrFail=%u\r\n", name,
                  (unsigned)s_hof[devIdx].requests,
                  (unsigned)s_hof[devIdx].completions,
                  (unsigned)s_hof[devIdx].timeouts,
@@ -1170,7 +1143,7 @@ void UsbPd_Handoff_Capture(uint8 devIdx)
                  (unsigned)s_hof[devIdx].rejects,
                  (unsigned)s_hof[devIdx].apuOff,
                  (unsigned)s_hof[devIdx].aborts,
-                 (unsigned)s_hof[devIdx].resultWrFails);
+                 (unsigned)s_hof[devIdx].busyWrFails);
     Debug_Printf("[HOF %s]   terminal-fail recovery: termFails=%u bounceArmed=%u "
                  "portBounced=%u\r\n", name,
                  (unsigned)s_hof[devIdx].termFails,
@@ -1585,7 +1558,7 @@ void UsbPd_Handoff_GetStatus(uint8 devIdx, UsbPd_HofStatus_t *out)
     out->rejects       = h->rejects;
     out->apuOff        = h->apuOff;
     out->aborts        = h->aborts;
-    out->resultWrFails = h->resultWrFails;
+    out->busyWrFails = h->busyWrFails;
 }
 
 UsbPd_ApuStubMode_t UsbPd_Handoff_GetApuMode(void)   { return s_apuMode; }

@@ -734,8 +734,7 @@ static void prv_CmdUsbPd(const char *args)
                 if (one && (p != only)) { continue; }
                 Debug_Printf("\r\n[3] Hand-off mailbox, port %u  (the 0x1038 area the PD "
                              "and EC share)\r\n", (unsigned)p);
-                Debug_Print("     0x1038..103C payload, 0x103D Busy, 0x103F result "
-                            "(decoded)\r\n");
+                Debug_Print("     0x1038..103C payload, 0x103D Busy (decoded)\r\n");
                 UsbPd_Handoff_Capture(p);
             }
 
@@ -975,16 +974,16 @@ static void prv_CmdUsbPd(const char *args)
                 Debug_Print("  Type-5 (A2h) read FAILED (APU target not answering)\r\n");
             }
             UsbPd_ApuIf_GetStats(port, &a);
-            Debug_Printf("  Type-3 (80h) = %02X %02X %02X: Crossbar_Ready(USB_PD_Status "
-                         "b5)=%u Error(b0)=%u port0-cmd=%u port1-cmd=%u\r\n",
+            Debug_Printf("  Type-3 (80h) = %02X %02X %02X: Crossbar_Ready(byte0 "
+                         "b6)=%u Error(b0)=%u port0-cmd=%u port1-cmd=%u\r\n",
                          a.lastT3[0], a.lastT3[1], a.lastT3[2],
-                         (unsigned)((a.lastT3[0] >> 5) & 1u),
+                         (unsigned)((a.lastT3[0] >> 6) & 1u),
                          (unsigned)(a.lastT3[0] & 1u),
                          (unsigned)((a.lastT3[1] >> 6) & 3u),
                          (unsigned)((a.lastT3[2] >> 6) & 3u));
             Debug_Print("    note: two crossbar views - PHY_Crossbar_Status (Type-5 b7, "
-                        "real-time) vs Crossbar_Ready (Type-3 b5, configured). The EC "
-                        "write-gate uses the mirror below.\r\n");
+                        "real-time hint) vs Crossbar_Ready (Type-3 b6). The EC "
+                        "write-gate uses Type-3 b6 only.\r\n");
             Debug_Printf("    crossbar mirror (write-gate) = %u   port0-cmd/port1-cmd: "
                          "0=in-progress 1=complete 2=timeout\r\n",
                          (unsigned)UsbPd_ApuIf_GetCrossbarMirror(port));
@@ -1111,12 +1110,12 @@ static void prv_CmdUsbPd(const char *args)
                          hs.replayPending ? "  re-apply pending" : "",
                          hs.safeStep ? "  (Safe step)" : "");
             Debug_Printf("          req=%u ok=%u to=%u nak=%u rej=%u off=%u abort=%u "
-                         "resWrFail=%u busy=%u owned=%u payload=%02X %02X %02X %02X %02X "
+                         "busyWrFail=%u busy=%u owned=%u payload=%02X %02X %02X %02X %02X "
                          "(%u ms)\r\n",
                          (unsigned)hs.requests, (unsigned)hs.completions,
                          (unsigned)hs.timeouts, (unsigned)hs.naks,
                          (unsigned)hs.rejects, (unsigned)hs.apuOff,
-                         (unsigned)hs.aborts, (unsigned)hs.resultWrFails,
+                         (unsigned)hs.aborts, (unsigned)hs.busyWrFails,
                          (unsigned)hs.busy, (unsigned)hs.pdOwned,
                          hs.payload[0], hs.payload[1], hs.payload[2],
                          hs.payload[3], hs.payload[4], (unsigned)hs.elapsedMs);
@@ -1241,10 +1240,10 @@ static void prv_CmdI2cStat(void)
         uint32 to = 0u, longest = 0u, xfers = 0u, cfg = 0u;
         I2cMaster_GetStats(b, &to, &longest, &xfers, &cfg);
         Debug_Printf("  bus%u (%s): timeouts=%u longestWait=%u ms xfers=%u "
-                     "xferTimeout=%u ms\r\n",
+                     "xferTimeout=%u ms (PD 0x40/0x42 on bus0: min %u ms)\r\n",
                      (unsigned)b, (b == 0u) ? "CYPD/HPI" : "APML",
                      (unsigned)to, (unsigned)longest, (unsigned)xfers,
-                     (unsigned)cfg);
+                     (unsigned)cfg, (unsigned)I2C_PD_XFER_TIMEOUT_MS);
         {
             uint32 lc = 0u, lt = 0u, lw = 0u;
             I2cMaster_GetLockStats(b, &lc, &lt, &lw);
@@ -1258,6 +1257,13 @@ static void prv_CmdI2cStat(void)
             Debug_Printf("         STOP after read: sent=%u failed=%u "
                          "(combined write+read ends with S..Sr..P)\r\n",
                          (unsigned)ss, (unsigned)sf);
+        }
+        {
+            uint32 rr = 0u, rs = 0u, rb = 0u;
+            I2cMaster_GetRecoveryStats(b, &rr, &rs, &rb);
+            Debug_Printf("         line recovery after timeout: runs=%u "
+                         "sdaStuck=%u stillBusy=%u\r\n",
+                         (unsigned)rr, (unsigned)rs, (unsigned)rb);
         }
     }
     Debug_Print("  ('i2ctmo <bus> <ms>' to adjust, 'i2cstat clear' via reset)\r\n");

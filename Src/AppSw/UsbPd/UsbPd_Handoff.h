@@ -11,19 +11,19 @@
  *
  *   1. reads payload + Busy (0x1038..0x103D),
  *   2. waits until the APU is out of reset (P15.5) and its crossbar is ready
- *      (PHY_Crossbar_Status / USB_PD_Status[5]),
+ *      (Type-3 byte0 b6; Type-5 b7 only triggers the Type-3 read),
  *   3. writes the payload to the APU target (Type-1, Index set by the EC),
  *      inserting a Safe command first when the mode changes,
  *   4. waits for USBC_PD_INT and reads Type-5 then Type-3 for the command
  *      status, retrying a bounded number of times,
- *   5. writes the result byte (0x103F) and then clears Busy (0x103D = 0).
- *      Only the EC clears Busy. Busy clear means "EC finished", the result
- *      byte says whether the APU was updated.
+ *   5. clears Busy (0x103D = 0). Only the EC clears Busy, and Busy clear is
+ *      the only completion signal: there is no result byte (0x103E/0x103F
+ *      are not used). The result is kept by the EC for logs and NvLog.
  *
  * Other inputs: Type-C detach aborts a request after the current attempt and
  * drives the APU to Safe; a PD reset (0x80) abandons the request without
- * touching result/Busy; an APU that is off or not ready completes the request
- * with result APU_OFF and the latest desired state is re-applied once the APU
+ * touching Busy; an APU that is off or not ready completes the request
+ * (EC result APU_OFF) and the latest desired state is re-applied once the APU
  * is ready (S0 entry / P15.5 rising edge).
  *
  * All of this runs on CPU3 (the sole I2C0 master); no I2C runs in interrupt
@@ -58,7 +58,7 @@ typedef enum
     USBPD_HOF_PENDING,      /* request held until the APU is ready / free     */
     USBPD_HOF_APU_BUSY,     /* Type-1 written, waiting for the command status */
     USBPD_HOF_RECOVERING,   /* between a failed attempt and the retry         */
-    USBPD_HOF_DONE,         /* completed, result written (transient)          */
+    USBPD_HOF_DONE,         /* completed, Busy cleared (transient)            */
 } UsbPd_HofState_t;
 
 /** Diagnostics snapshot for one port. */
@@ -72,7 +72,7 @@ typedef struct
     uint32  completions;    /* finished with result OK             */
     uint32  timeouts;       /* finished with result TIMEOUT        */
     uint32  elapsedMs;      /* time since the current request began */
-    uint8   lastResult;     /* result byte of the last finished request */
+    uint8   lastResult;     /* EC result of the last finished request   */
     uint8   lastMode;       /* mode last completed on the APU, 0xFF unknown */
     boolean safeStep;       /* current command is the inserted Safe step */
     boolean pdOwned;        /* the PD waits on this request (Busy=1)      */
@@ -81,7 +81,7 @@ typedef struct
     uint32  rejects;
     uint32  apuOff;
     uint32  aborts;
-    uint32  resultWrFails;  /* result-byte (0x103F) write to the PD rejected */
+    uint32  busyWrFails;    /* Busy-clear (0x103D) write to the PD rejected */
 } UsbPd_HofStatus_t;
 
 /** Timing parameters (build defaults, adjustable at run time). */
@@ -154,7 +154,7 @@ void UsbPd_Handoff_Apply(uint8 devIdx, const uint8 *payload5);
 
 /**
  * @brief Read-only diagnostic snapshot of one controller's hand-off context:
- *        the raw 5-byte payload + busy + result from 0x1038..0x103F (decoded
+ *        the raw 5-byte payload + Busy from 0x1038..0x103D (decoded
  *        against the Type-1 bitmap), TYPE_C/PD/ALT_MODE/VBUS for correlation,
  *        and the current state-machine settings. Writes nothing.
  */

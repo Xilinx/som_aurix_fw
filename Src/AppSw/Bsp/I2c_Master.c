@@ -7,7 +7,8 @@
  * loops.  A clock-stretching or dying SB-TSI freezes CPU1 forever
  * (Sapphire PM-state-6 hang).  We run the same 7-bit FIFO state
  * machine as write2/read2, but every RIS / TX_END wait has an STM
- * deadline; on expiry we stop the kernel and ReinitBus.
+ * deadline; on expiry we stop the kernel, recover the wires (SCL pulses +
+ * STOP as GPIO) and ReinitBus.
  *
  * TODO: temporary. iLLD 1.20.0 has no bounded or non-blocking
  * transfer, so prv_Write2Bounded / prv_Read2Bounded are a parallel
@@ -25,6 +26,7 @@
 #include "IfxI2c_I2c.h"
 #include "IfxI2c.h"
 #include "IfxI2c_PinMap.h"
+#include "IfxPort.h"
 #include "IfxCpu.h"
 #include "Uart_Debug.h"
 
@@ -117,10 +119,25 @@ static uint8 prv_BusIdxFromMod(const Ifx_I2C *i2c)
     return (i2c == &MODULE_I2C0) ? 0u : 1u;
 }
 
-static uint32 prv_XferTimeoutMs(uint8 busIdx)
+/* 7-bit target of the master transfer in progress on each bus. */
+static uint8 s_curAddr[2];
+
+static uint32 prv_BusTimeoutMs(uint8 busIdx)
 {
     uint32 to = s_stats[busIdx & 1u].xferTimeoutMs;
     return (to == 0u) ? I2C_XFER_TIMEOUT_MS : to;
+}
+
+static uint32 prv_XferTimeoutMs(uint8 busIdx)
+{
+    uint32 to = prv_BusTimeoutMs(busIdx);
+    if ((busIdx == 0u) &&
+        ((s_curAddr[0] == I2C_PD_ADDR0) || (s_curAddr[0] == I2C_PD_ADDR1)) &&
+        (to < I2C_PD_XFER_TIMEOUT_MS))
+    {
+        to = I2C_PD_XFER_TIMEOUT_MS;
+    }
+    return to;
 }
 
 static void prv_NoteWait(uint8 busIdx, uint32 waitedMs)
@@ -165,9 +182,11 @@ static void prv_LogTimeout(uint8 busIdx)
 {
     if (Stm_IsElapsedMs(&s_lastTimeoutLogMs, 1000u))
     {
-        Debug_Printf("[I2C] bus%u transfer timeout — kernel reinit "
-                     "(core %u, lock waits=%u)\r\n",
-                     (unsigned)busIdx, (unsigned)IfxCpu_getCoreIndex(),
+        Debug_Printf("[I2C] bus%u transfer timeout (target 0x%02X, %u ms) — "
+                     "line recovery + STOP + kernel reinit (core %u, lock waits=%u)\r\n",
+                     (unsigned)busIdx, (unsigned)s_curAddr[busIdx & 1u],
+                     (unsigned)prv_XferTimeoutMs(busIdx),
+                     (unsigned)IfxCpu_getCoreIndex(),
                      (unsigned)s_lockContended[busIdx & 1u]);
     }
 }
@@ -237,6 +256,99 @@ void I2cMaster_AbortBus(uint8 busIdx)
     boolean locked = prv_BusLockAcquire(busIdx);   /* proceed anyway if stuck */
     prv_AbortBusNoLock(busIdx);
     if (locked) { prv_BusLockRelease(busIdx); }
+}
+
+/* Half SCL period for the GPIO recovery (100 kHz, valid for every target). */
+#define I2C_RECOVER_HALF_US     5u
+#define I2C_RECOVER_MAX_CLOCKS  9u
+
+static volatile uint32 s_recRuns[2];
+static volatile uint32 s_recSdaStuck[2];
+static volatile uint32 s_recStillBusy[2];
+
+void I2cMaster_GetRecoveryStats(uint8 busIdx, uint32 *pRuns,
+                                uint32 *pSdaStuck, uint32 *pStillBusy)
+{
+    uint8 i = busIdx & 1u;
+    if (pRuns      != NULL_PTR) { *pRuns      = s_recRuns[i]; }
+    if (pSdaStuck  != NULL_PTR) { *pSdaStuck  = s_recSdaStuck[i]; }
+    if (pStillBusy != NULL_PTR) { *pStillBusy = s_recStillBusy[i]; }
+}
+
+/*
+ * Free the wires after a timed-out transfer. Stopping the module (RUN=0)
+ * only releases our drivers: a target caught mid-byte can keep SDA low and
+ * every target may still think a transaction is open, so BUSSTAT never
+ * returns to idle. With the pins as open-drain GPIO, pulse SCL (up to 9
+ * clocks) until SDA is released, then drive a STOP. The module reinit that
+ * follows restores the I2C pin function.
+ */
+static void prv_RecoverLines(uint8 busIdx)
+{
+    const IfxI2c_Scl_InOut *sclPin = (busIdx == 0u) ? &IfxI2c0_SCL_P13_1_INOUT
+                                                    : &IfxI2c1_SCL_P11_14_INOUT;
+    const IfxI2c_Sda_InOut *sdaPin = (busIdx == 0u) ? &IfxI2c0_SDA_P13_2_INOUT
+                                                    : &IfxI2c1_SDA_P11_13_INOUT;
+    Ifx_P *sclP = sclPin->pin.port;
+    Ifx_P *sdaP = sdaPin->pin.port;
+    uint8  scl  = sclPin->pin.pinIndex;
+    uint8  sda  = sdaPin->pin.pinIndex;
+    uint32 n;
+
+    s_recRuns[busIdx & 1u]++;
+    IfxPort_setPinHigh(sclP, scl);              /* released before the mux switch */
+    IfxPort_setPinHigh(sdaP, sda);
+    IfxPort_setPinModeOutput(sclP, scl, IfxPort_OutputMode_openDrain,
+                             IfxPort_OutputIdx_general);
+    IfxPort_setPinModeOutput(sdaP, sda, IfxPort_OutputMode_openDrain,
+                             IfxPort_OutputIdx_general);
+    Stm_DelayUs(I2C_RECOVER_HALF_US);
+
+    if (IfxPort_getPinState(sdaP, sda) == FALSE)
+    {
+        s_recSdaStuck[busIdx & 1u]++;
+        for (n = 0u; (n < I2C_RECOVER_MAX_CLOCKS) &&
+                     (IfxPort_getPinState(sdaP, sda) == FALSE); n++)
+        {
+            IfxPort_setPinLow(sclP, scl);
+            Stm_DelayUs(I2C_RECOVER_HALF_US);
+            IfxPort_setPinHigh(sclP, scl);
+            Stm_DelayUs(I2C_RECOVER_HALF_US);
+        }
+    }
+
+    /* STOP: SDA low while SCL is low, SCL high, then SDA high. */
+    IfxPort_setPinLow(sclP, scl);
+    Stm_DelayUs(I2C_RECOVER_HALF_US);
+    IfxPort_setPinLow(sdaP, sda);
+    Stm_DelayUs(I2C_RECOVER_HALF_US);
+    IfxPort_setPinHigh(sclP, scl);
+    Stm_DelayUs(I2C_RECOVER_HALF_US);
+    IfxPort_setPinHigh(sdaP, sda);
+    Stm_DelayUs(I2C_RECOVER_HALF_US);
+}
+
+/* Timeout path: stop the kernel, free the wires, then reinit the module. */
+static void prv_RecoverBusNoLock(uint8 busIdx)
+{
+    Ifx_I2C *mod;
+
+    if ((busIdx != 0u) && (busIdx != 1u))
+    {
+        return;
+    }
+    mod = prv_Mod(busIdx);
+    IfxI2c_stop(mod);
+    IfxI2c_clearAllProtocolInterruptSources(mod);
+    IfxI2c_clearAllErrorInterruptSources(mod);
+    IfxI2c_clearAllDtrInterruptSources(mod);
+    IfxI2c_resetFifo(mod);
+    prv_RecoverLines(busIdx);
+    prv_ReinitBusNoLock(busIdx);
+    if (prv_BusIsBusy(busIdx))
+    {
+        s_recStillBusy[busIdx & 1u]++;
+    }
 }
 
 /* End every combined write+read (repeated start) transaction with a STOP.
@@ -325,7 +437,7 @@ void I2cMaster_GetStats(uint8 busIdx, uint32 *timeouts, uint32 *longestWaitMs,
     if (timeouts      != NULL_PTR) { *timeouts      = s_stats[busIdx].timeouts; }
     if (longestWaitMs != NULL_PTR) { *longestWaitMs = s_stats[busIdx].longestWaitMs; }
     if (transfers     != NULL_PTR) { *transfers     = s_stats[busIdx].transfers; }
-    if (xferTimeoutMs != NULL_PTR) { *xferTimeoutMs = prv_XferTimeoutMs(busIdx); }
+    if (xferTimeoutMs != NULL_PTR) { *xferTimeoutMs = prv_BusTimeoutMs(busIdx); }
 }
 
 void I2cMaster_ResetStats(uint8 busIdx)
@@ -414,6 +526,7 @@ static void prv_LockBusForMaster(uint8 busIdx, IfxI2c_I2c_Device *dev)
 {
     /* CYPD master and the 0x54 slave share MODULE_I2C0. */
     s_stats[busIdx & 1u].transfers++;
+    s_curAddr[busIdx & 1u] = (uint8)(dev->deviceAddress >> 1u);
     if (busIdx == 0u)
     {
         I2cSlave_Suspend();
@@ -433,7 +546,7 @@ static I2c_Status_t prv_Timeout(uint8 busIdx)
 {
     s_stats[busIdx & 1u].timeouts++;
     prv_LogTimeout(busIdx);
-    prv_AbortBusNoLock(busIdx);             /* caller already holds the lock */
+    prv_RecoverBusNoLock(busIdx);           /* caller already holds the lock */
     return I2C_ERR_TIMEOUT;
 }
 

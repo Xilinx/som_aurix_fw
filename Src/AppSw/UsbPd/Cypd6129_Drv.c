@@ -334,6 +334,8 @@ const char *Cypd_EventName(uint8 code)
         case HPI_EVT_PD_CONTRACT:      return "PD_CONTRACT";
         case HPI_EVT_DP_MODE_ENTERED:  return "DP_MODE_ENTERED";
         case HPI_EVT_DP_STATUS_UPDATE: return "DP_STATUS_UPDATE";
+        case HPI_EVT_SOURCE_DISABLED:  return "SOURCE_DISABLED";
+        case HPI_EVT_ALT_MODE:         return "ALT_MODE";
         case HPI_EVT_AMD_APU_REQUEST:  return "AMD_APU_REQUEST(0xE0)";
         case HPI_EVT_AMD_HPD_LOW_HIGH: return "AMD_HPD_LOW_HIGH(0xE1)";
         case HPI_EVT_AMD_HPD_HIGH_LOW: return "AMD_HPD_HIGH_LOW(0xE2)";

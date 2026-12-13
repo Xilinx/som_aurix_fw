@@ -26,6 +26,15 @@
  *  iLLD 1.20.0 write2/read2 spin forever on RIS==0; we never call those. */
 #define I2C_XFER_TIMEOUT_MS     20u
 
+/** Per-wait bound for the CYPD6129 PD controllers on bus 0 only. They may
+ *  stretch SCL for tens of ms while busy (Infineon guidance: 100 ms). The
+ *  APU targets on the same bus keep the bus timeout. */
+#ifndef I2C_PD_XFER_TIMEOUT_MS
+#define I2C_PD_XFER_TIMEOUT_MS  100u
+#endif
+#define I2C_PD_ADDR0            0x40u
+#define I2C_PD_ADDR1            0x42u
+
 typedef enum
 {
     I2C_OK      = 0,
@@ -111,8 +120,8 @@ uint32 I2cMaster_GetRawBusStatus(uint8 busIdx);
 /**
  * @brief Set the per-transfer wait timeout for one bus at run time.
  *        0 = I2C0 (CYPD/HPI), 1 = I2C1 (APML). Default is
- *        I2C_XFER_TIMEOUT_MS. Raising bus 0 (e.g. to ~200 ms) tolerates PD
- *        clock-stretching during heavy activity. Clamped to [1, 1000] ms.
+ *        I2C_XFER_TIMEOUT_MS. The PD targets on bus 0 always get at least
+ *        I2C_PD_XFER_TIMEOUT_MS. Clamped to [1, 1000] ms.
  */
 void I2cMaster_SetXferTimeoutMs(uint8 busIdx, uint32 ms);
 
@@ -140,6 +149,12 @@ void I2cMaster_ResetStats(uint8 busIdx);
 /* Number of STOP conditions sent to end combined (repeated-start) reads, and
  * how many of those timed out. */
 void I2cMaster_GetStopStats(uint8 busIdx, uint32 *pSent, uint32 *pFailed);
+
+/* Line recoveries run after a timeout or a stuck-busy bus (SCL pulses until
+ * SDA is released, then a STOP), how many found SDA held low, and how many
+ * left the bus still busy after the module reinit. */
+void I2cMaster_GetRecoveryStats(uint8 busIdx, uint32 *pRuns,
+                                uint32 *pSdaStuck, uint32 *pStillBusy);
 
 void I2cMaster_GetLockStats(uint8 busIdx, uint32 *pContended,
                             uint32 *pTimeouts, uint32 *pMaxWaitMs);

@@ -66,9 +66,7 @@ I2c_Status_t UsbPd_ApuIf_ReadIntStatus(uint8 devIdx, uint8 *pStatus)
     st = prv_Read(devIdx, APU_CMD_TYPE5, pStatus, 1u);
     if (st == I2C_OK)
     {
-        s_st[devIdx].lastIntStatus  = *pStatus;
-        s_st[devIdx].crossbarMirror =
-            (boolean)((*pStatus & APU_INT_CROSSBAR_STATUS) != 0u);
+        s_st[devIdx].lastIntStatus = *pStatus;
     }
     return st;
 }
@@ -120,9 +118,10 @@ I2c_Status_t UsbPd_ApuIf_Service(uint8 devIdx, uint8 index,
         return st;
     }
     out->intStatus     = st5;
-    out->crossbarReady = (boolean)((st5 & APU_INT_CROSSBAR_STATUS) != 0u);
+    out->crossbarReady = s_st[devIdx].crossbarMirror;
 
-    if ((st5 & APU_INT_PORT_STATUS_MASK) != 0u)
+    if (((st5 & APU_INT_PORT_STATUS_MASK) != 0u) ||
+        (((st5 & APU_INT_CROSSBAR_STATUS) != 0u) != s_st[devIdx].crossbarMirror))
     {
         st = UsbPd_ApuIf_ReadPortStatus(devIdx, out->t3);
         if (st != I2C_OK)
@@ -159,17 +158,17 @@ boolean UsbPd_ApuIf_IntAsserted(void)
 
 boolean UsbPd_ApuIf_IsCrossbarReady(uint8 devIdx)
 {
-    uint8 st5 = 0u;
+    uint8 t3[APU_TYPE3_LEN];
 
     if (s_crossbarForce != APU_CROSSBAR_AUTO)
     {
         return (boolean)(s_crossbarForce != 0u);
     }
-    if (UsbPd_ApuIf_ReadIntStatus(devIdx, &st5) != I2C_OK)
+    if (UsbPd_ApuIf_ReadPortStatus(devIdx, t3) != I2C_OK)
     {
         return FALSE;
     }
-    return (boolean)((st5 & APU_INT_CROSSBAR_STATUS) != 0u);
+    return (boolean)((t3[0] & APU_T3_CROSSBAR_READY) != 0u);
 }
 
 boolean UsbPd_ApuIf_GetCrossbarMirror(uint8 devIdx)
