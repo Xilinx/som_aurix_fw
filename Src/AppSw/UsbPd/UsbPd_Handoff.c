@@ -70,8 +70,8 @@
  * for less than 84 ms or the USB 3.x link drops to USB 2.0. */
 #define USBPD_SAFE_DWELL_LIMIT_MS   84u
 /* Terminal failure (both attempts failed, PD waiting): the port is bounced
- * once. 1 = PORT_DISABLE first and Busy cleared when the disable completes;
- * 0 = Busy cleared first, then PORT_DISABLE. PORT_ENABLE follows once the
+ * once. 1 = port disable first and Busy cleared when the disable completes;
+ * 0 = Busy cleared first, then port disable. port enable follows once the
  * port's Crossbar Ready reads 1 (UsbPd_Manager port policy). */
 #ifndef USBPD_TERMFAIL_DISABLE_FIRST
 #define USBPD_TERMFAIL_DISABLE_FIRST 1
@@ -380,7 +380,7 @@ static void prv_Close(uint8 devIdx)
 }
 
 /* Terminal-failure port bounce: the APU state is unknown and HPD is gated
- * low until a mode is confirmed again. FALSE if PORT_DISABLE was not sent. */
+ * low until a mode is confirmed again. FALSE if port disable was not sent. */
 static boolean prv_StartBounce(uint8 devIdx)
 {
     UsbPd_HofPort_t *h = &s_hof[devIdx];
@@ -389,8 +389,8 @@ static boolean prv_StartBounce(uint8 devIdx)
     h->lastMode    = APU_MODE_UNKNOWN;
     UsbPd_Hpd_SetCrossbarDp(devIdx, FALSE);
     prv_NvFault(devIdx, 0x3Au);
-    Debug_Printf("[HOF %s] terminal failure #%u: port bounce - PORT_DISABLE now, "
-                 "PORT_ENABLE once Crossbar Ready\r\n", prv_Name(devIdx),
+    Debug_Printf("[HOF %s] terminal failure #%u: port bounce - port disable now, "
+                 "port enable once Crossbar Ready\r\n", prv_Name(devIdx),
                  (unsigned)h->termFails);
     return UsbPd_PortCtl_Disable(devIdx, "terminal failure");
 }
@@ -449,7 +449,7 @@ static void prv_Finish(uint8 devIdx, uint8 result)
     if (bounce && prv_StartBounce(devIdx))
     {
         h->state = USBPD_HOF_TERMFAIL;
-        Debug_Printf("[HOF %s] Busy is cleared once PORT_DISABLE completes\r\n",
+        Debug_Printf("[HOF %s] Busy is cleared once port disable completes\r\n",
                      prv_Name(devIdx));
         return;
     }
@@ -955,7 +955,7 @@ static void prv_Step(uint8 devIdx)
                 }
                 break;
             case USBPD_HOF_TERMFAIL:
-                /* PORT_DISABLE answered (or gave up): now release Busy. */
+                /* port disable answered (or gave up): now release Busy. */
                 if (!UsbPd_PortCtl_IsBusy(devIdx))
                 {
                     prv_Report(devIdx, h->lastResult);
@@ -984,7 +984,7 @@ static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
         (h->state == USBPD_HOF_TERMFAIL))
     {
         /* A command is on the APU (it must complete or time out before the
-         * next write), or a terminal-failure PORT_DISABLE is open. The older
+         * next write), or a terminal-failure port disable is open. The older
          * request stops reporting to the PD. */
         Debug_Printf("[HOF %s] new request while %s - queued, older "
                      "request no longer reports\r\n", name,
@@ -1304,7 +1304,7 @@ void UsbPd_Handoff_OnDetach(uint8 devIdx)
     h = &s_hof[devIdx];
     h->replayPending = FALSE;
     /* A real unplug clears the terminal-failure episode; the disconnect that
-     * our own PORT_DISABLE causes does not. */
+     * our own port disable causes does not. */
     if (UsbPd_PortCtl_GetState(devIdx) == USBPD_PORT_CTL_ENABLED)
     {
         h->termFails   = 0u;

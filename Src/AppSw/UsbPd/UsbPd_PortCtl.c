@@ -14,7 +14,7 @@
 
 #if (USBPD_FEATURE_ENABLE == 1u)
 
-/* PORT_DISABLE can take ~1 s with VBUS present (HPI spec 4.2.3.15). */
+/* port disable can take ~1 s with VBUS present (HPI spec 4.2.3.15). */
 #ifndef USBPD_PORTCTL_RESP_MS
 #define USBPD_PORTCTL_RESP_MS       1500u
 #endif
@@ -115,10 +115,13 @@ void UsbPd_PortCtl_Init(UsbPd_PortCtlState_t initial)
     }
 }
 
+/* Not PD_CONTROL Port Disable (0x11): on CCG6SF it puts the controller in
+ * Deep Sleep, and only a device reset brings Type-C back; PDPORT_ENABLE
+ * cannot undo it and this board has no PD reset line. */
 boolean UsbPd_PortCtl_Disable(uint8 devIdx, const char *why)
 {
-    return prv_Send(devIdx, HPI_REG_PD_CONTROL, HPI_PDCMD_PORT_DISABLE,
-                    USBPD_PORT_CTL_DISABLING, "PORT_DISABLE (0x1006=0x11)", why);
+    return prv_Send(devIdx, HPI_REG_PDPORT_ENABLE, HPI_PDPORT_DISABLE_ALL,
+                    USBPD_PORT_CTL_DISABLING, "PDPORT_ENABLE (0x002C=0x00)", why);
 }
 
 boolean UsbPd_PortCtl_Enable(uint8 devIdx, const char *why)
@@ -142,10 +145,10 @@ boolean UsbPd_PortCtl_OnResponse(uint8 devIdx, uint8 queue, uint8 code)
     {
         return FALSE;
     }
-    /* PD_CONTROL is a port register (port queue), PDPORT_ENABLE a device
-     * register (device queue). */
+    /* PDPORT_ENABLE is a device register: its response is on the device
+     * queue for both directions. */
     disabling = (boolean)(p->st.state == USBPD_PORT_CTL_DISABLING);
-    if (disabling ? (queue != 0u) : (queue != CYPD_PORT_DEVICE))
+    if (queue != CYPD_PORT_DEVICE)
     {
         return FALSE;
     }
@@ -166,7 +169,7 @@ boolean UsbPd_PortCtl_OnResponse(uint8 devIdx, uint8 queue, uint8 code)
     {
         Debug_Printf("[PORT %s] %s refused: response 0x%02X (%s) after %u ms\r\n",
                      CYPD_DEVICES[devIdx].name,
-                     disabling ? "PORT_DISABLE" : "PDPORT_ENABLE",
+                     disabling ? "port disable" : "port enable",
                      (unsigned)code, Cypd_EventName(code), (unsigned)took);
         prv_Fail(devIdx, 0x3Cu);
     }
@@ -203,7 +206,7 @@ void UsbPd_PortCtl_Run(void)
             Debug_Printf("[PORT %s] %s: no response in %u ms - state unknown "
                          "(no device reset sent)\r\n", CYPD_DEVICES[i].name,
                          (p->st.state == USBPD_PORT_CTL_DISABLING)
-                             ? "PORT_DISABLE" : "PDPORT_ENABLE",
+                             ? "port disable" : "port enable",
                          (unsigned)USBPD_PORTCTL_RESP_MS);
             Cypd_HpiAsyncAbandon(i);
             prv_Fail(i, 0x3Du);

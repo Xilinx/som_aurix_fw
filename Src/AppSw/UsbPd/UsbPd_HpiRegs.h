@@ -157,6 +157,7 @@
 #define HPI_PDCMD_EC_INIT_COMPLETE  0x10u
 #define HPI_PDCMD_PORT_DISABLE      0x11u   /* disable Type-C + PD on the port */
 #define HPI_PDPORT_ENABLE_PORT0     0x01u   /* PDPORT_ENABLE mask, single port */
+#define HPI_PDPORT_DISABLE_ALL      0x00u   /* PDPORT_ENABLE mask, port off    */
 
 /* ====================================================================== */
 /*  EVENT_MASK value (spec Table 87, 4 bytes, port-0 address 0x1024)      */

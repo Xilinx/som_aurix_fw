@@ -2,10 +2,10 @@
  * @file    UsbPd_PortCtl.h
  * @brief   Asynchronous PD port disable / enable (one command per controller).
  *
- * PORT_DISABLE (PD_CONTROL 0x1006 = 0x11) can take about 1 s while VBUS is
- * present (HPI spec 4.2.3.15), far longer than the 20 ms response wait of
- * Cypd_HpiWrite. This module sends PORT_DISABLE / PDPORT_ENABLE (0x002C)
- * without waiting, completes the command when the PD's response arrives
+ * Port off / on is PDPORT_ENABLE (0x002C) = 0x00 / 0x01. Turning a port off
+ * can take about 1 s while VBUS is present (HPI spec 4.2.3.15), far longer
+ * than the 20 ms response wait of Cypd_HpiWrite. This module sends the
+ * write without waiting, completes the command when the PD's response arrives
  * through the normal interrupt service, and gives up after
  * USBPD_PORTCTL_RESP_MS. It never resets the PD while a command is open.
  *
@@ -22,7 +22,7 @@ typedef enum
 {
     USBPD_PORT_CTL_UNKNOWN = 0,     /* not commanded, or last command failed */
     USBPD_PORT_CTL_ENABLED,
-    USBPD_PORT_CTL_DISABLING,       /* PORT_DISABLE sent, awaiting response  */
+    USBPD_PORT_CTL_DISABLING,       /* port disable sent, awaiting response  */
     USBPD_PORT_CTL_DISABLED,
     USBPD_PORT_CTL_ENABLING,        /* PDPORT_ENABLE sent, awaiting response */
 } UsbPd_PortCtlState_t;
@@ -30,7 +30,7 @@ typedef enum
 typedef struct
 {
     UsbPd_PortCtlState_t state;
-    uint32  commands;       /* PORT_DISABLE / PDPORT_ENABLE sent           */
+    uint32  commands;       /* port disable / enable sent                 */
     uint32  failures;       /* error response, I2C failure or no response  */
     uint32  lastMs;         /* send-to-response time of the last command   */
     uint32  maxMs;
@@ -40,7 +40,7 @@ typedef struct
  *         enables its port by itself and no port policy is built in). */
 void UsbPd_PortCtl_Init(UsbPd_PortCtlState_t initial);
 
-/** @brief Send PORT_DISABLE. FALSE if a command is open, the retry back-off
+/** @brief Send port disable. FALSE if a command is open, the retry back-off
  *         after a failure is running, or the write failed. */
 boolean UsbPd_PortCtl_Disable(uint8 devIdx, const char *why);
 

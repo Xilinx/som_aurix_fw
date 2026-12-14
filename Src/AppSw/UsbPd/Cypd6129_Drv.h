@@ -111,7 +111,7 @@ Cypd_Status_t Cypd_HpiWrite(uint8 devIdx, uint16 reg16, const uint8 *pBuf,
 uint8 Cypd_GetLastWriteResponse(uint8 devIdx);
 
 /**
- * @brief Start a slow HPI command (e.g. PORT_DISABLE, which can take ~1 s)
+ * @brief Start a slow HPI command (e.g. a port disable, which can take ~1 s)
  *        without waiting for its response. The response arrives later as a
  *        command response (isEvent = FALSE) from Cypd_ServiceInterrupts on the
  *        queue of @p reg16. Until then, or until Cypd_HpiAsyncAbandon(),
