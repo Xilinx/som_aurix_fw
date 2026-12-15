@@ -100,7 +100,7 @@ typedef struct
     uint8   lastResult;
     uint8   lastMode;       /* APU_MODE_UNKNOWN until a command completes   */
     boolean testBypass;     /* injected: stub, no gate, no PD writes        */
-    boolean pdOwned;        /* PD waits: write result + clear Busy at end   */
+    boolean pdOwned;        /* PD waits: clear Busy at the end             */
     boolean pdTimedOut;     /* 0xC0 seen: re-check Busy before clearing it  */
     boolean safeStep;       /* current command is the inserted Safe step    */
     boolean safeDone;       /* Safe step of this attempt already completed  */
@@ -1346,7 +1346,7 @@ void UsbPd_Handoff_OnPdReset(uint8 devIdx)
     }
     if (h->state != USBPD_HOF_IDLE)
     {
-        /* The PD lost its own state: never write result or Busy for the old
+        /* The PD lost its own state: never clear Busy for the old
          * request. */
         h->pdOwned    = FALSE;
         h->pdTimedOut = FALSE;

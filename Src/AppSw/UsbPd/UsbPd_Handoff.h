@@ -177,8 +177,8 @@ void UsbPd_Handoff_Reconcile(uint8 devIdx);
 
 /**
  * @brief Startup: a Busy=1 found at EC boot is stale. The EC returns the APU
- *        to Safe (or reports APU_OFF if the APU is in reset), writes a
- *        non-zero result and clears Busy. Call once after the PD bring-up.
+ *        to Safe (or reports APU_OFF if the APU is in reset) and clears
+ *        Busy. Call once after the PD bring-up.
  */
 void UsbPd_Handoff_StartupReconcile(void);
 

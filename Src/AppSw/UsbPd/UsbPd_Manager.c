@@ -582,8 +582,7 @@ void UsbPdManager_Init(void)
     }
 
     /* A Busy=1 found at EC startup predates this EC boot and is stale: the
-     * EC returns the APU to Safe (or reports APU_OFF), writes a non-zero
-     * result and clears Busy. */
+     * EC returns the APU to Safe (or reports APU_OFF) and clears Busy. */
     UsbPd_Handoff_StartupReconcile();
 }
 
