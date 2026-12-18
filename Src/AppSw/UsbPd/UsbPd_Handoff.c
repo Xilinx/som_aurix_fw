@@ -111,6 +111,7 @@ typedef struct
     uint8   termFails;      /* consecutive terminal failures on this port    */
     boolean portBounced;    /* already bounced this episode: next fail = down */
     uint32  tStartMs;
+    uint32  tDispatchMs;    /* first APU write of this request: watchdog base */
     uint32  tCmdMs;
     uint32  tSafeDoneMs;
     uint32  tPollMs;
@@ -534,10 +535,16 @@ static void prv_ServiceIdleInt(void)
 
         if (((s.intStatus & ~APU_INT_CROSSBAR_STATUS) != 0u) && !repeat)
         {
-            Debug_Printf("[APU 0x%02X] INT status 0x%02X crossbar=%u%s\r\n",
+            Debug_Printf("[APU 0x%02X] INT status 0x%02X crossbar=%u%s "
+                         "[PHY=%u xferErr=%u cmdDone=%u xbarChg=%u mbox=%u]\r\n",
                          (unsigned)UsbPd_ApuIf_Addr(i), (unsigned)s.intStatus,
                          (unsigned)s.crossbarReady,
-                         (before != s.crossbarReady) ? " (changed)" : "");
+                         (before != s.crossbarReady) ? " (changed)" : "",
+                         (unsigned)((s.intStatus & APU_INT_CROSSBAR_STATUS) != 0u),
+                         (unsigned)((s.intStatus & APU_INT_XFER_ERROR)      != 0u),
+                         (unsigned)((s.intStatus & APU_INT_CMD_COMPLETE)    != 0u),
+                         (unsigned)((s.intStatus & APU_INT_CROSSBAR_CHANGE) != 0u),
+                         (unsigned)((s.intStatus & APU_INT_MAILBOX)         != 0u));
         }
 
         s_idleIntLast[i]  = s.intStatus;
@@ -576,6 +583,13 @@ static prv_Plan_t prv_PlanCommand(uint8 devIdx)
     if (h->safeStep || (desired == APU_MODE_SAFE))
     {
         h->cmd[1] = (uint8)(h->cmd[1] & (uint8)~(APU_MODE_MASK | APU_MODE_RSVD_BIT));
+    }
+
+    /* USB4 and TBT3 must be 0 unless Mode is USB4/TBT3, including in the
+     * inserted Safe step. */
+    if ((h->cmd[1] & APU_MODE_MASK) != APU_MODE_USB4_TBT3)
+    {
+        h->cmd[2] = (uint8)(h->cmd[2] & (uint8)~(APU_T1_B2_USB4 | APU_T1_B2_TBT3));
     }
 
     if (!h->safeStep && !prv_UseStub(devIdx) &&
@@ -630,6 +644,10 @@ static void prv_Dispatch(uint8 devIdx)
     s_apuOwner = devIdx;
     h->tCmdMs  = now;
     h->tPollMs = now;
+    if (h->tDispatchMs == 0u)
+    {
+        h->tDispatchMs = now;   /* watchdog counts the command phase only */
+    }
 
     if (prv_UseStub(devIdx))
     {
@@ -860,40 +878,53 @@ static boolean prv_TryDispatch(uint8 devIdx)
 
     if (!(apuOn && xbar))
     {
+        boolean wantSafe = (boolean)(h->safeOnly ||
+                                     (prv_DesiredMode(devIdx) == APU_MODE_SAFE));
+
         if (!h->heldNoted)
         {
-            Debug_Printf("[HOF %s] PENDING held: APU not ready (P15.5=%u crossbar=%u)\r\n",
+            Debug_Printf("[HOF %s] APU not ready (P15.5=%u crossbar=%u)\r\n",
                          name, (unsigned)apuOn, (unsigned)xbar);
             h->heldNoted = TRUE;
         }
-        if (!h->pdOwned)
+
+        /* A Safe request needs no APU write while the APU is off or the
+         * crossbar is not ready - the APU default is Safe - so complete it at
+         * once instead of holding Busy or treating it as a failure. The
+         * not-ready wait never becomes an attempt failure or a port bounce. */
+        if (wantSafe)
         {
-            /* Nobody waits: keep the desired state and apply it when ready. */
-            if (!h->safeOnly)
+            if (h->pdOwned)
             {
-                Debug_Printf("[HOF %s] deferred until the APU is ready\r\n", name);
+                Debug_Printf("[HOF %s] Safe while APU %s - completing at once, "
+                             "no APU write\r\n", name,
+                             apuOn ? "crossbar not ready" : "off (P15.5 low)");
+                prv_Finish(devIdx, HPI_APU_RESULT_OK);
             }
+            else
             {
-                boolean replay = (boolean)!h->safeOnly;
-                h->state = USBPD_HOF_IDLE;
-                h->safeOnly = FALSE;
-                h->abortReq = FALSE;
-                h->replayPending = replay;
+                h->state         = USBPD_HOF_IDLE;
+                h->safeOnly      = FALSE;
+                h->abortReq      = FALSE;
+                h->replayPending = FALSE;
             }
             return FALSE;
         }
-        if (!apuOn || prv_Expired(now, h->tStartMs, s_cfg.readyWaitMs))
+
+        /* Any non-Safe request is held (Busy stays 1) and re-applied when the
+         * APU is ready. No APU_OFF completion, so the PD cannot see a cleared
+         * Busy and enable VBUS with the USB-C mux not yet routed. A
+         * real disconnect still clears Busy at once via OnDetach. */
+        if (!h->pdOwned)
         {
-            boolean replay = (boolean)!h->safeOnly;
-            Debug_Printf("[HOF %s] APU %s - completing with APU_OFF%s\r\n", name,
-                         apuOn ? "crossbar not ready in time" : "in reset (P15.5 low)",
-                         replay ? ", desired state kept for S0" : "");
-            prv_Finish(devIdx, HPI_APU_RESULT_APU_OFF);
-            if (s_hof[devIdx].state == USBPD_HOF_IDLE)
-            {
-                s_hof[devIdx].replayPending = replay;
-            }
+            /* Nobody waits on Busy: keep the desired state, apply on ready. */
+            Debug_Printf("[HOF %s] deferred until the APU is ready\r\n", name);
+            h->state         = USBPD_HOF_IDLE;
+            h->safeOnly      = FALSE;
+            h->abortReq      = FALSE;
+            h->replayPending = TRUE;
         }
+        /* pdOwned: stay PENDING, Busy held, re-checked next pass. */
         return FALSE;
     }
 
@@ -923,9 +954,10 @@ static void prv_Step(uint8 devIdx)
         UsbPd_HofState_t before = h->state;
         uint32 now = Stm_GetTimeMs();
 
-        if ((h->state != USBPD_HOF_IDLE) && (h->state != USBPD_HOF_TERMFAIL) &&
+        if (((h->state == USBPD_HOF_APU_BUSY) || (h->state == USBPD_HOF_RECOVERING)) &&
+            (h->tDispatchMs != 0u) &&
             h->pdOwned && !h->testBypass &&
-            prv_Expired(now, h->tStartMs, s_cfg.watchdogMs))
+            prv_Expired(now, h->tDispatchMs, s_cfg.watchdogMs))
         {
             Debug_Printf("[HOF %s] watchdog %u ms expired in %s\r\n", prv_Name(devIdx),
                          (unsigned)s_cfg.watchdogMs, UsbPd_Handoff_StateName(h->state));
@@ -1017,6 +1049,7 @@ static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
     h->heldNoted     = FALSE;
     h->tSafeDoneMs   = 0u;
     h->tStartMs      = Stm_GetTimeMs();
+    h->tDispatchMs   = 0u;
     h->state         = USBPD_HOF_PENDING;
     h->requests++;
 
@@ -1024,6 +1057,26 @@ static void prv_StartRequest(uint8 devIdx, const uint8 *payload, uint8 busy,
                  "busy=%u -> %s\r\n", name, why, testBypass ? ", injected" : "",
                  payload[0], payload[1], payload[2], payload[3], payload[4],
                  (unsigned)busy, prv_ModeName(prv_DesiredMode(devIdx)));
+
+    if (!safeOnly)
+    {
+        uint8 mode  = (uint8)(payload[1] & APU_MODE_MASK);
+        uint8 flags = (uint8)(payload[2] & (APU_T1_B2_USB4 | APU_T1_B2_TBT3));
+
+        if ((mode != APU_MODE_USB4_TBT3) && (flags != 0u))
+        {
+            Debug_Printf("[HOF %s] ANOMALY: payload sets USB4/TBT3 with Mode=%s "
+                         "- cleared for the APU\r\n", name, prv_ModeName(mode));
+        }
+        else if ((mode == APU_MODE_USB4_TBT3) &&
+                 (flags != APU_T1_B2_USB4) && (flags != APU_T1_B2_TBT3))
+        {
+            Debug_Printf("[HOF %s] ANOMALY: Mode=USB4/TBT3 with USB4=%u TBT3=%u "
+                         "- sent as received\r\n", name,
+                         (unsigned)(flags & APU_T1_B2_USB4),
+                         (unsigned)((flags & APU_T1_B2_TBT3) >> 1));
+        }
+    }
 
     prv_Step(devIdx);
 }

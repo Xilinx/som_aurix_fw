@@ -64,6 +64,11 @@
 #define APU_MODE_MAX                APU_MODE_USB4_TBT3
 #define APU_MODE_UNKNOWN            0xFFu
 
+/* Type-1 byte2: USB4 b0 (bit 16), TBT3 b1 (bit 17). Both must be 0 unless
+ * Mode is USB4/TBT3 (Guide 57239 Table 13). */
+#define APU_T1_B2_USB4              0x01u
+#define APU_T1_B2_TBT3              0x02u
+
 #define APU_CROSSBAR_AUTO           0xFFu
 
 /** Decoded result of one interrupt service on a target. */
