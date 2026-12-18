@@ -104,8 +104,10 @@ static NvLog_Shared_t g_nvShared __attribute__((section(".ipc_shared")));
 static volatile boolean s_initialised   = FALSE;
 static uint8            s_activeSlot    = 0u;
 static uint32           s_bootCounter   = 0u;
-static uint32           s_eventsInSlot  = 0u;   /* Record positions used in active slot */
-static uint8            s_seqNum        = 0u;
+static uint32           s_eventsInSlot  = 0u;   /* Records written to active slot this session */
+static uint32           s_writePos      = 0u;   /* Physical record position of the next write */
+static uint32           s_seq32         = 0u;   /* 32-bit record sequence (stamped into reserved) */
+static boolean          s_wrapped       = FALSE; /* ring has recycled at least once */
 static boolean          s_hdrSealed     = FALSE; /* header seal pages programmed */
 static uint32           s_seenFallback  = 0u;   /* fallbackSeq the owner last re-scanned at */
 
@@ -153,6 +155,34 @@ typedef char NvLog_AssertHdr32[(sizeof(NvLog_SlotHeader_t) == 32u) ? 1 : -1];
 static uint32 prv_SlotAddr(uint8 slotIdx)
 {
     return DFLASH_CRASHLOG_ADDR + ((uint32)slotIdx * SLOT_SIZE);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Ring geometry helpers (ring positions are NVLOG_RING_FIRST..LAST) */
+/* ------------------------------------------------------------------ */
+
+/** Ring sector (1..7) that holds a ring position. */
+static uint32 prv_RingSec(uint32 pos)
+{
+    return (pos + 1u) / NVLOG_RECORDS_PER_SECTOR;
+}
+
+/** TRUE if a ring position is the first record of its sector. */
+static boolean prv_RingSectorStart(uint32 pos)
+{
+    return (((pos + 1u) % NVLOG_RECORDS_PER_SECTOR) == 0u);
+}
+
+/** Next ring position, wrapping NVLOG_RING_LAST -> NVLOG_RING_FIRST. */
+static uint32 prv_RingNext(uint32 pos)
+{
+    return (pos >= NVLOG_RING_LAST) ? NVLOG_RING_FIRST : (pos + 1u);
+}
+
+/** Previous ring position, wrapping NVLOG_RING_FIRST -> NVLOG_RING_LAST. */
+static uint32 prv_RingPrev(uint32 pos)
+{
+    return (pos <= NVLOG_RING_FIRST) ? NVLOG_RING_LAST : (pos - 1u);
 }
 
 /** XOR of every 32-bit word of the record except the checksum itself. */
@@ -315,34 +345,167 @@ static NvLog_RecState_t prv_Classify(const NvLog_Event_t *pEvt)
     return NVLOG_REC_CORRUPT;
 }
 
-static void prv_Scan(uint8 slot, NvLog_SlotScan_t *pScan)
+/**
+ * Extended scan of one slot.  Walks every record position (never stops at
+ * the first blank), so it works for a wrapped ring as well as a linear
+ * slot.  The newest record is the one with the highest sequence number;
+ * for a Phase-1 slot (all reserved == 0) the ">=" test makes the last
+ * valid record in physical order win, preserving Phase-1 behaviour.
+ */
+typedef struct
 {
-    uint32 n;
+    uint32  valid;
+    uint32  corrupt;
+    uint32  bootValid;      /* valid records in the boot head (pos < RING_FIRST) */
+    uint32  ringValid;      /* valid records in the ring                          */
+    uint8   lastType;       /* type of the newest valid record                    */
+    uint32  newestPos;      /* physical position of the newest valid record       */
+    uint32  newestSeq;      /* its sequence number                                */
+    boolean hasValid;
+    boolean wrapped;        /* ring recycled: a ring blank precedes ring data     */
+    uint32  firstBlank;     /* first blank position (NVLOG_EVENTS_PER_SLOT = none) */
+    uint32  oldestRingPos;  /* first live ring record after the gap (if wrapped)   */
+} NvLog_ScanEx_t;
+
+static void prv_ScanEx(uint8 slot, NvLog_ScanEx_t *sx)
+{
+    uint32 p;
+    boolean seenRingBlank = FALSE;
     NvLog_Event_t evt;
 
-    pScan->used     = 0u;
-    pScan->valid    = 0u;
-    pScan->corrupt  = 0u;
-    pScan->lastType = 0u;
+    memset(sx, 0, sizeof(*sx));
+    sx->firstBlank    = NVLOG_EVENTS_PER_SLOT;
+    sx->oldestRingPos = NVLOG_RING_FIRST;
 
-    for (n = 0u; n < NVLOG_EVENTS_PER_SLOT; n++)
+    for (p = 0u; p < NVLOG_EVENTS_PER_SLOT; p++)
     {
-        prv_ReadEvent(slot, n, &evt);
-        switch (prv_Classify(&evt))
+        NvLog_RecState_t cls;
+        prv_ReadEvent(slot, p, &evt);
+        cls = prv_Classify(&evt);
+
+        if (cls == NVLOG_REC_BLANK)
         {
-            case NVLOG_REC_BLANK:
-                pScan->used = n;
-                return;
-            case NVLOG_REC_VALID:
-                pScan->valid++;
-                pScan->lastType = evt.eventType;
-                break;
-            default:
-                pScan->corrupt++;
-                break;
+            if (sx->firstBlank == NVLOG_EVENTS_PER_SLOT) sx->firstBlank = p;
+            if (p >= NVLOG_RING_FIRST) seenRingBlank = TRUE;
+            continue;
+        }
+
+        /* non-blank: valid data at a ring position after a ring blank
+         * means the ring has recycled at least once */
+        if ((p >= NVLOG_RING_FIRST) && seenRingBlank) sx->wrapped = TRUE;
+
+        if (cls == NVLOG_REC_VALID)
+        {
+            uint32 seq = evt.reserved;
+            sx->valid++;
+            if (p < NVLOG_RING_FIRST) sx->bootValid++;
+            else                      sx->ringValid++;
+            if (!sx->hasValid || ((sint32)(seq - sx->newestSeq) >= 0))
+            {
+                sx->hasValid  = TRUE;
+                sx->newestSeq = seq;
+                sx->newestPos = p;
+                sx->lastType  = evt.eventType;
+            }
+        }
+        else
+        {
+            sx->corrupt++;
         }
     }
-    pScan->used = n;
+
+    /* Find the oldest live ring record: the first valid ring position
+     * whose ring-predecessor is blank (the single gap->data boundary). */
+    if (sx->wrapped && (sx->ringValid > 0u))
+    {
+        for (p = NVLOG_RING_FIRST; p <= NVLOG_RING_LAST; p++)
+        {
+            NvLog_Event_t pe;
+            prv_ReadEvent(slot, p, &evt);
+            if (prv_Classify(&evt) != NVLOG_REC_VALID) continue;
+            prv_ReadEvent(slot, prv_RingPrev(p), &pe);
+            if (prv_Classify(&pe) == NVLOG_REC_BLANK)
+            {
+                sx->oldestRingPos = p;
+                break;
+            }
+        }
+    }
+}
+
+static void prv_Scan(uint8 slot, NvLog_SlotScan_t *pScan)
+{
+    NvLog_ScanEx_t sx;
+    prv_ScanEx(slot, &sx);
+    pScan->valid    = sx.valid;
+    pScan->corrupt  = sx.corrupt;
+    pScan->lastType = sx.lastType;
+    pScan->used     = sx.wrapped ? NVLOG_EVENTS_PER_SLOT : sx.firstBlank;
+}
+
+/** Visitor for a chronological walk; chronoIdx 0 is the oldest record. */
+typedef void (*NvLog_Emit_t)(void *ctx, uint32 chronoIdx, uint32 physPos,
+                             const NvLog_Event_t *pEvt);
+
+/**
+ * Visit every valid record of a slot oldest-first: boot head in physical
+ * order, then the ring.  A linear ring is read physically up to the first
+ * blank; a wrapped ring is read circularly from just after the gap, so a
+ * mid-ring blank does not end the walk.  Returns the number of records.
+ */
+static uint32 prv_WalkChrono(uint8 slot, const NvLog_ScanEx_t *sx,
+                             NvLog_Emit_t emit, void *ctx)
+{
+    uint32 idx = 0u;
+    uint32 p;
+    NvLog_Event_t evt;
+
+    for (p = 0u; p < NVLOG_RING_FIRST; p++)
+    {
+        prv_ReadEvent(slot, p, &evt);
+        if (prv_Classify(&evt) == NVLOG_REC_VALID)
+        {
+            emit(ctx, idx, p, &evt);
+            idx++;
+        }
+    }
+
+    if (sx->ringValid == 0u) return idx;
+
+    if (!sx->wrapped)
+    {
+        for (p = NVLOG_RING_FIRST; p <= NVLOG_RING_LAST; p++)
+        {
+            NvLog_RecState_t cls;
+            prv_ReadEvent(slot, p, &evt);
+            cls = prv_Classify(&evt);
+            if (cls == NVLOG_REC_BLANK) break;
+            if (cls == NVLOG_REC_VALID) { emit(ctx, idx, p, &evt); idx++; }
+        }
+    }
+    else
+    {
+        uint32 steps;
+        p = sx->oldestRingPos;
+        for (steps = 0u; steps < NVLOG_RING_RECORDS; steps++)
+        {
+            NvLog_RecState_t cls;
+            prv_ReadEvent(slot, p, &evt);
+            cls = prv_Classify(&evt);
+            if (cls == NVLOG_REC_BLANK) break;
+            if (cls == NVLOG_REC_VALID) { emit(ctx, idx, p, &evt); idx++; }
+            p = prv_RingNext(p);
+        }
+    }
+    return idx;
+}
+
+/** TRUE if the active slot's record position reads back all-zero (erased). */
+static boolean prv_PosBlank(uint32 pos)
+{
+    NvLog_Event_t e;
+    prv_ReadEvent(s_activeSlot, pos, &e);
+    return prv_IsBlank(&e);
 }
 
 static const char *prv_Verdict(const NvLog_SlotScan_t *pScan)
@@ -351,22 +514,82 @@ static const char *prv_Verdict(const NvLog_SlotScan_t *pScan)
     return (pScan->lastType == NVLOG_EVT_SLOT_SEALED) ? "CLEAN" : "UNCLEAN";
 }
 
+/** Advance the write cursor one position (boot head linear, then ring). */
+static void prv_AdvanceCursor(void)
+{
+    if (s_writePos < NVLOG_RING_FIRST)
+    {
+        s_writePos++;                       /* 126 -> 127 enters the ring */
+    }
+    else
+    {
+        uint32 nxt = prv_RingNext(s_writePos);
+        if (nxt == NVLOG_RING_FIRST) s_wrapped = TRUE;
+        s_writePos = nxt;
+    }
+}
+
 /**
- * Write one record at the append position.
- * NVLOG_ERR_BUSY: nothing was issued, position unchanged.
- * NVLOG_ERR_DFLASH: the position may be partly programmed and is
- * skipped; the next attempt goes to the following position.
+ * Keep a blank sector ready ahead of the cursor.  When the cursor sits on
+ * the first record of a ring sector, erase the NEXT ring sector if it still
+ * holds data (idempotent: a sector already blank is skipped, which saves
+ * erase cycles on the first lap).  The single-sector erase blocks the owner
+ * for up to ~0.5 s; events produced meanwhile wait in the per-core rings,
+ * and no concurrent program is possible on the one DFlash0 bank anyway.
+ */
+static NvLog_Status_t prv_EnsureWritable(void)
+{
+    uint32 curSec;
+    uint32 nextSec;
+    uint32 nextFirstPos;
+
+    if (s_writePos < NVLOG_RING_FIRST)      return NVLOG_OK;   /* boot head */
+    if (!prv_RingSectorStart(s_writePos))   return NVLOG_OK;   /* mid-sector */
+
+    curSec       = prv_RingSec(s_writePos);                 /* 1..7 */
+    nextSec      = (curSec % NVLOG_RING_SECTORS) + 1u;      /* 7 -> 1 */
+    nextFirstPos = (nextSec * NVLOG_RECORDS_PER_SECTOR) - 1u;
+    if (prv_PosBlank(nextFirstPos)) return NVLOG_OK;        /* already clear */
+
+    {
+        uint32 secAddr = prv_SlotAddr(s_activeSlot) + (nextSec * SECTOR_SIZE);
+        DFlash_Status_t ds = DFlash_EraseSectors(secAddr, 1u);
+        if ((ds == DFLASH_ERR_BUSY) || (ds == DFLASH_ERR_OWNER))
+        {
+            return NVLOG_ERR_BUSY;          /* retry on the next pass */
+        }
+        if (ds != DFLASH_OK)
+        {
+            Debug_Printf("[NVLOG] ring erase-ahead sec %u failed %u errsr=%02X\r\n",
+                         (unsigned)nextSec, (unsigned)ds,
+                         (unsigned)DFlash_GetLastErrsr());
+            /* degraded: leave it; the later write into that sector fails
+             * and the position is skipped */
+        }
+    }
+    return NVLOG_OK;
+}
+
+/**
+ * Write one record at the current cursor position.
+ * NVLOG_ERR_BUSY: nothing was issued, position unchanged (retry later).
+ * NVLOG_ERR_DFLASH: the position may be partly programmed and is skipped;
+ * the next attempt goes to the following position.
  */
 static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
 {
     uint32 addr;
     DFlash_Status_t ds;
+    NvLog_Status_t es;
 
-    if (s_eventsInSlot >= NVLOG_EVENTS_PER_SLOT)
-        return NVLOG_ERR_FULL;
+    es = prv_EnsureWritable();
+    if (es == NVLOG_ERR_BUSY)
+    {
+        return NVLOG_ERR_BUSY;
+    }
 
     addr = prv_SlotAddr(s_activeSlot) + NVLOG_HEADER_SIZE
-         + (s_eventsInSlot * (uint32)sizeof(NvLog_Event_t));
+         + (s_writePos * (uint32)sizeof(NvLog_Event_t));
 
     ds = DFlash_Write(addr, evt, sizeof(NvLog_Event_t));
     if ((ds == DFLASH_ERR_BUSY) || (ds == DFLASH_ERR_OWNER))
@@ -375,25 +598,26 @@ static NvLog_Status_t prv_WriteEventToDFlash(const NvLog_Event_t *evt)
     }
     if (ds != DFLASH_OK)
     {
-        Debug_Printf("[NVLOG] wr fail %u: slot=%u n=%u errsr=%02X\r\n",
+        Debug_Printf("[NVLOG] wr fail %u: slot=%u pos=%u errsr=%02X\r\n",
                      (unsigned)ds, (unsigned)s_activeSlot,
-                     (unsigned)s_eventsInSlot, (unsigned)DFlash_GetLastErrsr());
-        s_eventsInSlot++;
+                     (unsigned)s_writePos, (unsigned)DFlash_GetLastErrsr());
+        prv_AdvanceCursor();                /* skip the bad position */
         return NVLOG_ERR_DFLASH;
     }
 
+    prv_AdvanceCursor();
     s_eventsInSlot++;
     return NVLOG_OK;
 }
 
-/** Assign seqNum and checksum, then write, moving on after a failed position. */
+/** Assign sequence number and checksum, then write, moving past a failure. */
 static NvLog_Status_t prv_Commit(NvLog_Event_t *pEvt)
 {
     NvLog_Status_t st = NVLOG_ERR_DFLASH;
     uint32 tries;
 
-    pEvt->seqNum   = s_seqNum;
-    pEvt->reserved = 0u;
+    pEvt->seqNum   = (uint8)s_seq32;
+    pEvt->reserved = s_seq32;
     pEvt->checksum = prv_Checksum(pEvt);
 
     for (tries = 0u; tries < NVLOG_FLUSH_RETRY_MAX; tries++)
@@ -403,7 +627,7 @@ static NvLog_Status_t prv_Commit(NvLog_Event_t *pEvt)
     }
     if (st == NVLOG_OK)
     {
-        s_seqNum++;
+        s_seq32++;
     }
     return st;
 }
@@ -536,12 +760,31 @@ static void prv_ReportDrops(void)
     }
 }
 
-/** Re-derive the append position from flash (after a fallback batch). */
+/** Re-derive the write cursor, sequence and wrap state from flash.
+ *  Used after a CPU0 fallback batch, and whenever ownership changes
+ *  (the consumer state statics are per-core and resynced from flash). */
 static void prv_Rescan(void)
 {
-    NvLog_SlotScan_t scan;
-    prv_Scan(s_activeSlot, &scan);
-    s_eventsInSlot = scan.used;
+    NvLog_ScanEx_t sx;
+    prv_ScanEx(s_activeSlot, &sx);
+
+    s_wrapped = sx.wrapped;
+    if (!sx.hasValid)
+    {
+        s_writePos = 0u;
+        s_seq32    = 0u;
+    }
+    else if (!sx.wrapped)
+    {
+        s_writePos = sx.firstBlank;             /* next free position */
+        s_seq32    = sx.newestSeq + 1u;
+    }
+    else
+    {
+        s_writePos = prv_RingNext(sx.newestPos);/* just past the newest */
+        s_seq32    = sx.newestSeq + 1u;
+    }
+    s_eventsInSlot = sx.valid + sx.corrupt;
     s_seenFallback = g_nvShared.fallbackSeq;
 }
 
@@ -880,7 +1123,12 @@ NvLog_Status_t NvLog_Init(void)
     {
         NvLog_SlotScan_t prev;
 
+        /* A power cut during an erase-ahead can leave a sector of the
+         * previous slot half-erased.  Scan it with the uncorrectable-ECC
+         * bus trap disabled so such a read cannot trap the core. */
+        DFlash_EccGuardBegin();
         prv_Scan(bestSlot, &prev);
+        DFlash_EccGuardEnd();
         bootData[1] = bestSlot;
         bootData[2] = (prev.valid == 0u) ? NVLOG_VERDICT_EMPTY
                     : (prev.lastType == NVLOG_EVT_SLOT_SEALED) ? NVLOG_VERDICT_CLEAN
@@ -917,8 +1165,10 @@ NvLog_Status_t NvLog_Init(void)
     }
 
     s_eventsInSlot  = 0u;
+    s_writePos      = 0u;
+    s_seq32         = 0u;
+    s_wrapped       = FALSE;
     s_hdrSealed     = FALSE;
-    s_seqNum        = 0u;
     s_flushCount    = 0u;
     s_flushErrors   = 0u;
     s_writeDrops    = 0u;
@@ -1133,12 +1383,32 @@ void NvLog_NoteSessionStart(void)
     }
 }
 
+/* Oldest-first reader: fill the buffer until it is full. */
+typedef struct { NvLog_Event_t *buf; uint32 max; uint32 n; } NvLog_ReadCtx_t;
+
+static void prv_EmitOldest(void *ctx, uint32 idx, uint32 pos, const NvLog_Event_t *pEvt)
+{
+    NvLog_ReadCtx_t *c = (NvLog_ReadCtx_t *)ctx;
+    (void)idx; (void)pos;
+    if (c->n < c->max) c->buf[c->n++] = *pEvt;
+}
+
+/* Newest-first reader: keep only records from chrono index >= skip. */
+typedef struct { NvLog_Event_t *buf; uint32 max; uint32 n; uint32 skip; } NvLog_RecentCtx_t;
+
+static void prv_EmitRecent(void *ctx, uint32 idx, uint32 pos, const NvLog_Event_t *pEvt)
+{
+    NvLog_RecentCtx_t *c = (NvLog_RecentCtx_t *)ctx;
+    (void)pos;
+    if ((idx >= c->skip) && (c->n < c->max)) c->buf[c->n++] = *pEvt;
+}
+
 NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
                               uint32 maxEvents, uint32 *pCount)
 {
     NvLog_SlotHeader_t hdr;
-    uint32 n;
-    uint32 got = 0u;
+    NvLog_ScanEx_t sx;
+    NvLog_ReadCtx_t ctx;
 
     if (slotIdx >= SLOT_COUNT) return NVLOG_ERR_PARAM;
     if (pEvents == NULL_PTR || pCount == NULL_PTR) return NVLOG_ERR_PARAM;
@@ -1147,22 +1417,44 @@ NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
 
     if (prv_ReadSlotHeader(slotIdx, &hdr) != NVLOG_OK)
         return NVLOG_ERR_DFLASH;
-
     if (hdr.magic != NVLOG_SLOT_MAGIC)
         return NVLOG_OK;  /* Empty slot, count=0 */
 
-    for (n = 0u; (n < NVLOG_EVENTS_PER_SLOT) && (got < maxEvents); n++)
-    {
-        NvLog_RecState_t st;
-        prv_ReadEvent(slotIdx, n, &pEvents[got]);
-        st = prv_Classify(&pEvents[got]);
-        if (st == NVLOG_REC_BLANK)
-            break;
-        if (st == NVLOG_REC_VALID)
-            got++;
-    }
+    ctx.buf = pEvents;
+    ctx.max = maxEvents;
+    ctx.n   = 0u;
+    prv_ScanEx(slotIdx, &sx);
+    (void)prv_WalkChrono(slotIdx, &sx, prv_EmitOldest, &ctx);
 
-    *pCount = got;
+    *pCount = ctx.n;
+    return NVLOG_OK;
+}
+
+NvLog_Status_t NvLog_ReadRecent(uint8 slotIdx, NvLog_Event_t *pEvents,
+                                uint32 maxEvents, uint32 *pCount)
+{
+    NvLog_SlotHeader_t hdr;
+    NvLog_ScanEx_t sx;
+    NvLog_RecentCtx_t ctx;
+
+    if (slotIdx >= SLOT_COUNT) return NVLOG_ERR_PARAM;
+    if (pEvents == NULL_PTR || pCount == NULL_PTR) return NVLOG_ERR_PARAM;
+
+    *pCount = 0u;
+
+    if (prv_ReadSlotHeader(slotIdx, &hdr) != NVLOG_OK)
+        return NVLOG_ERR_DFLASH;
+    if (hdr.magic != NVLOG_SLOT_MAGIC)
+        return NVLOG_OK;
+
+    prv_ScanEx(slotIdx, &sx);
+    ctx.buf  = pEvents;
+    ctx.max  = maxEvents;
+    ctx.n    = 0u;
+    ctx.skip = (sx.valid > maxEvents) ? (sx.valid - maxEvents) : 0u;
+    (void)prv_WalkChrono(slotIdx, &sx, prv_EmitRecent, &ctx);
+
+    *pCount = ctx.n;
     return NVLOG_OK;
 }
 
@@ -1272,12 +1564,28 @@ void NvLog_DumpSlotInfo(void)
                  (unsigned)st.fallbackWrites, (unsigned)st.fallbackSkips);
 }
 
+/* Print a record during a chronological dump (idx >= skip only). */
+typedef struct { uint32 skip; } NvLog_DumpCtx_t;
+
+static void prv_EmitDump(void *ctx, uint32 idx, uint32 pos, const NvLog_Event_t *pEvt)
+{
+    NvLog_DumpCtx_t *c = (NvLog_DumpCtx_t *)ctx;
+    if (idx < c->skip) return;
+
+    Debug_Printf("[NVLOG]   #%u @%u t=%ums %-12s sev=%u src=%u d0=%08X d1=%08X d2=%08X d3=%08X\r\n",
+                 (unsigned)idx, (unsigned)pos, (unsigned)pEvt->timestamp,
+                 prv_EventName(pEvt->eventType),
+                 (unsigned)pEvt->severity, (unsigned)pEvt->source,
+                 (unsigned)pEvt->data[0], (unsigned)pEvt->data[1],
+                 (unsigned)pEvt->data[2], (unsigned)pEvt->data[3]);
+}
+
 void NvLog_DumpRecent(uint8 slot, uint32 count)
 {
+    NvLog_ScanEx_t sx;
     NvLog_SlotScan_t scan;
     NvLog_SlotHeader_t hdr;
-    uint32 start;
-    uint32 i;
+    NvLog_DumpCtx_t ctx;
 
     if (!s_initialised) { Debug_Print("[NVLOG] not init\r\n"); return; }
 
@@ -1286,36 +1594,26 @@ void NvLog_DumpRecent(uint8 slot, uint32 count)
     if (slot >= SLOT_COUNT)
         { Debug_Print("[NVLOG] bad slot\r\n"); return; }
 
-    prv_Scan(slot, &scan);
-    if (scan.used == 0u)
+    prv_ScanEx(slot, &sx);
+    if (sx.valid == 0u)
     {
         Debug_Printf("[NVLOG] Slot %u: no events\r\n", (unsigned)slot);
         return;
     }
-    if (count > scan.used) count = scan.used;
-    start = scan.used - count;
+    if ((count == 0u) || (count > sx.valid)) count = sx.valid;
+    ctx.skip = sx.valid - count;
+
+    scan.valid    = sx.valid;
+    scan.corrupt  = sx.corrupt;
+    scan.lastType = sx.lastType;
+    scan.used     = sx.wrapped ? NVLOG_EVENTS_PER_SLOT : sx.firstBlank;
 
     (void)prv_ReadSlotHeader(slot, &hdr);
-    Debug_Printf("[NVLOG] Last %u records (slot %u, boot %u, %s):\r\n",
-                 (unsigned)count, (unsigned)slot, (unsigned)hdr.bootCounter,
-                 (slot == s_activeSlot) ? "OPEN" : prv_Verdict(&scan));
+    Debug_Printf("[NVLOG] Last %u of %u records (slot %u, boot %u, %s%s):\r\n",
+                 (unsigned)count, (unsigned)sx.valid, (unsigned)slot,
+                 (unsigned)hdr.bootCounter,
+                 (slot == s_activeSlot) ? "OPEN" : prv_Verdict(&scan),
+                 sx.wrapped ? ", wrapped" : "");
 
-    for (i = start; i < scan.used; i++)
-    {
-        NvLog_Event_t evt;
-        prv_ReadEvent(slot, i, &evt);
-
-        if (prv_Classify(&evt) != NVLOG_REC_VALID)
-        {
-            Debug_Printf("[NVLOG]   #%u: CORRUPTED\r\n", (unsigned)i);
-            continue;
-        }
-
-        Debug_Printf("[NVLOG]   #%u t=%ums %-12s sev=%u src=%u d0=%08X d1=%08X d2=%08X d3=%08X\r\n",
-                     (unsigned)i, (unsigned)evt.timestamp,
-                     prv_EventName(evt.eventType),
-                     (unsigned)evt.severity, (unsigned)evt.source,
-                     (unsigned)evt.data[0], (unsigned)evt.data[1],
-                     (unsigned)evt.data[2], (unsigned)evt.data[3]);
-    }
+    (void)prv_WalkChrono(slot, &sx, prv_EmitDump, &ctx);
 }

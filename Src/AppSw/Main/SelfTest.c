@@ -1018,6 +1018,116 @@ uint32 SelfTest_NvLogVerify(void)
     return err;
 }
 
+#define NVLOG_RING_TEST_COUNT   2000u   /* > boot head + 2 full ring laps */
+#define NVLOG_RING_TEST_TAG     0x4E56524Eu  /* "NVRN" in data[2] */
+
+uint32 SelfTest_NvLogRing(void)
+{
+    uint32 err = 0u;
+    NvLog_Stats_t before, after;
+    NvLog_SlotScan_t scan;
+    NvLog_Event_t buf[32];
+    uint32 token = Stm_GetTimeMs() | 1u;
+    uint32 got;
+    uint32 i;
+    uint8  slot;
+
+    Debug_Printf("[TEST:NVLOG_RING] Writing %u markers to wrap the in-slot ring...\r\n",
+                 (unsigned)NVLOG_RING_TEST_COUNT);
+    NvLog_GetStats(&before);
+    slot = before.activeSlot;
+
+    for (i = 0u; i < NVLOG_RING_TEST_COUNT; i++)
+    {
+        uint32 d[4] = { i, token, NVLOG_RING_TEST_TAG, 0u };
+        (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
+        if ((i % (NVLOG_RING_ENTRIES / 2u)) == ((NVLOG_RING_ENTRIES / 2u) - 1u))
+        {
+            (void)NvLog_Flush();            /* keep the rings from overflowing */
+            if ((i % 256u) == 255u) Tlf35585_ServiceWdt();
+        }
+    }
+    (void)NvLog_Flush();
+    Tlf35585_ServiceWdt();
+
+    (void)NvLog_ScanSlot(slot, &scan);
+    NvLog_GetStats(&after);
+
+    /* Boot head (127) kept + ring recycled to 5-6 live sectors (640-768). */
+    Debug_Printf("[TEST:NVLOG_RING] slot %u: valid=%u corrupt=%u (wrote %u)\r\n",
+                 (unsigned)slot, (unsigned)scan.valid, (unsigned)scan.corrupt,
+                 (unsigned)NVLOG_RING_TEST_COUNT);
+
+    if (scan.valid >= (NVLOG_RING_TEST_COUNT + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: ring did not recycle (nothing evicted)\r\n");
+    }
+    if ((scan.valid < (NVLOG_BOOTHEAD_RECORDS + 5u * NVLOG_RECORDS_PER_SECTOR))
+        || (scan.valid > (NVLOG_BOOTHEAD_RECORDS + NVLOG_RING_RECORDS)))
+    {
+        err++;
+        Debug_Printf("    FAIL: live count %u outside the expected %u..%u window\r\n",
+                     (unsigned)scan.valid,
+                     (unsigned)(NVLOG_BOOTHEAD_RECORDS + 5u * NVLOG_RECORDS_PER_SECTOR),
+                     (unsigned)(NVLOG_BOOTHEAD_RECORDS + NVLOG_RING_RECORDS));
+    }
+    if (after.ringDrops[2] != before.ringDrops[2])
+    {
+        err++;
+        Debug_Printf("    FAIL: %u events dropped from the CPU2 ring\r\n",
+                     (unsigned)(after.ringDrops[2] - before.ringDrops[2]));
+    }
+
+    /* Oldest records: the boot head must still start at marker 0. */
+    (void)NvLog_ReadSlot(slot, buf, 32u, &got);
+    {
+        boolean foundZero = FALSE;
+        for (i = 0u; i < got; i++)
+        {
+            if ((buf[i].eventType == NVLOG_EVT_MARKER) &&
+                (buf[i].data[2] == NVLOG_RING_TEST_TAG))
+            {
+                foundZero = (boolean)(buf[i].data[0] == 0u);
+                break;
+            }
+        }
+        if (!foundZero)
+        {
+            err++;
+            Debug_Print("    FAIL: oldest marker (0) not retained in the boot head\r\n");
+        }
+    }
+
+    /* Newest records: strictly increasing, ending at the last marker. */
+    (void)NvLog_ReadRecent(slot, buf, 32u, &got);
+    if ((got == 0u) || (buf[got - 1u].data[0] != (NVLOG_RING_TEST_COUNT - 1u)))
+    {
+        err++;
+        Debug_Printf("    FAIL: newest marker is %u, expected %u\r\n",
+                     (got == 0u) ? 0u : (unsigned)buf[got - 1u].data[0],
+                     (unsigned)(NVLOG_RING_TEST_COUNT - 1u));
+    }
+    for (i = 1u; i < got; i++)
+    {
+        if (buf[i].data[0] <= buf[i - 1u].data[0])
+        {
+            err++;
+            Debug_Print("    FAIL: recent markers not in chronological order\r\n");
+            break;
+        }
+    }
+
+    Debug_Print("[TEST:NVLOG_RING] Newest records:\r\n");
+    NvLog_DumpRecent(slot, 4u);
+
+    (void)NvLog_Init();                 /* rotate to a clean slot afterwards */
+    Tlf35585_ServiceWdt();
+
+    Debug_Printf("[TEST:NVLOG_RING] %s\r\n", prv_Result(err));
+    return err;
+}
+
 uint32 SelfTest_FusaAlert(void)
 {
     uint32 err = 0u;
@@ -1992,7 +2102,9 @@ void SelfTest_CliDispatch(const char *args)
         SelfTest_NvLogArm(FALSE);
     else if (prv_StrEq(args, "nvlog-verify"))
         SelfTest_NvLogVerify();
+    else if (prv_StrEq(args, "nvlog-ring"))
+        SelfTest_NvLogRing();
     else
         Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff"
-                    "|nvlog|nvlog-arm|nvlog-arm-crash|nvlog-verify]\r\n");
+                    "|nvlog|nvlog-arm|nvlog-arm-crash|nvlog-verify|nvlog-ring]\r\n");
 }

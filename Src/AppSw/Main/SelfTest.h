@@ -64,6 +64,10 @@ uint32 SelfTest_NvLogArm(boolean seal);
  *  end CLEAN (sealed) or UNCLEAN (crash case), as armed. */
 uint32 SelfTest_NvLogVerify(void);
 
+/** Phase-2 in-slot ring: write more records than a slot holds and check
+ *  the boot head is kept, the ring recycles, and reads stay in order. */
+uint32 SelfTest_NvLogRing(void);
+
 /** CLI dispatch — called from DebugCli when user types "selftest ..." */
 void SelfTest_CliDispatch(const char *args);
 

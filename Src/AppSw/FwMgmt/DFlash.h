@@ -185,6 +185,21 @@ boolean DFlash_IsDegraded(void);
 uint32 DFlash_GetLastErrsr(void);
 
 /**
+ * @brief  Disable the DMU host-interface uncorrectable-ECC bus trap.
+ *
+ * Call this around a read scan of a slot that a power cut may have left
+ * half-erased (e.g. the previous boot's slot at startup).  With the trap
+ * disabled an uncorrectable ECC read returns data instead of trapping the
+ * core; the caller sees it as a checksum failure (corrupt) and skips it.
+ * The previous DMU_HF_ECCC value is saved and must be restored with
+ * DFlash_EccGuardEnd().  Owner-core use only; not nestable.
+ */
+void DFlash_EccGuardBegin(void);
+
+/** @brief  Restore the DMU_HF_ECCC register saved by DFlash_EccGuardBegin(). */
+void DFlash_EccGuardEnd(void);
+
+/**
  * @brief  Read raw bytes from DFlash0.
  *
  * DFlash is memory-mapped, so this is a simple memcpy from the

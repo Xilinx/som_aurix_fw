@@ -215,7 +215,7 @@ static void prv_CmdHelp(void)
         "  help        This message\r\n"
         "  swap uart   Hand the shared UART to the x86 SoC until AURIX reset\r\n"
         "  selftest    selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff\r\n"
-        "              |nvlog|nvlog-arm|nvlog-arm-crash|nvlog-verify]\r\n"
+        "              |nvlog|nvlog-arm|nvlog-arm-crash|nvlog-verify|nvlog-ring]\r\n"
 #if (FAULT_INJECT_ENABLE == 1u)
         "  fault ss on|off  Inject TLF safe state (test build only)\r\n"
 #endif

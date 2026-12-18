@@ -72,6 +72,9 @@ static DFlash_Shared_t g_dflash __attribute__((section(".ipc_shared")));
 static void (*s_keepAlive)(void) = NULL_PTR;   /* CPU0 only */
 static uint64 s_lastKeepAliveUs   = 0U;        /* CPU0 only */
 
+/* Saved DMU_HF_ECCC across an ECC guard (owner core, scan only) */
+static uint32 s_ecccSaved = 0U;
+
 /* ------------------------------------------------------------------ */
 /*  Private helpers                                                   */
 /* ------------------------------------------------------------------ */
@@ -357,6 +360,21 @@ boolean DFlash_IsDegraded(void)
 uint32 DFlash_GetLastErrsr(void)
 {
     return g_dflash.lastErrsr;
+}
+
+void DFlash_EccGuardBegin(void)
+{
+    Ifx_DMU_HF_ECCC tmp;
+
+    s_ecccSaved = DMU_HF_ECCC.U;
+    tmp.U = s_ecccSaved;
+    tmp.B.TRAPDIS = 3U;     /* 0b11: uncorrectable ECC read does not trap */
+    DMU_HF_ECCC.U = tmp.U;
+}
+
+void DFlash_EccGuardEnd(void)
+{
+    DMU_HF_ECCC.U = s_ecccSaved;
 }
 
 DFlash_Status_t DFlash_Read(uint32 addr, void *pDest, uint32 len)

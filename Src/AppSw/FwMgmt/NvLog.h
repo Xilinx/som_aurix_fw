@@ -26,12 +26,22 @@
  * the highest boot counter as the previous boot, and starts this boot in
  * the next slot (one multi-sector erase).  One slot = one AURIX boot.
  *
- * Write strategy:
+ * Write strategy (Phase 2, in-slot ring):
  *   - Events are buffered in RAM and appended to the active slot.
- *   - The slot is never erased again until its next reuse, and no 8-byte
- *     DFlash page is programmed more than once between erases.  A record
- *     whose write fails is skipped, never re-programmed.
+ *   - Records fill the boot head (positions 0..126) linearly, then the
+ *     ring (127..1022), wrapping 1022 -> 127.  The boot head is never
+ *     recycled; the ring recycles oldest-first.  A 32-bit sequence number
+ *     is stamped into each record's reserved field and preserved across
+ *     wraps, giving a total order independent of physical position.
+ *   - When the write cursor enters a new ring sector, the next ring sector
+ *     is erased ("erase ahead") so a blank sector is always ready.  No
+ *     8-byte page is programmed more than once between erases; a record
+ *     whose write fails is skipped, never re-programmed.  Events produced
+ *     while a sector erases wait in the per-core rings.
  *   - NvLog_SealSlot() appends a SEALED record.  It does not erase.
+ *   - The whole slot is still erased once at init (one AURIX boot = one
+ *     slot).  Phase-1 slots (reserved == 0) are read back by physical
+ *     order for backward compatibility.
  *
  * Slot header, written in two steps (each 8-byte page programmed once):
  *   bytes  0- 7  magic, bootCounter            at slot init
@@ -44,12 +54,20 @@
  * always count records by scanning.
  *
  * Reading rules:
- *   - A record whose 32 bytes are all zero (erased) is blank and marks
- *     the end of the slot's data.  A non-blank record with eventType 0
- *     or a bad checksum is reported as corrupt and skipped.
- *   - Clean vs crash is decided by the last valid record, not by the
- *     header seal flag: a slot whose last valid record is SEALED ended
- *     cleanly; anything else did not.
+ *   - A record whose 32 bytes are all zero (erased) is blank.  A non-blank
+ *     record with eventType 0 or a bad checksum is reported as corrupt and
+ *     skipped.
+ *   - Chronological order is the boot head (physical order) followed by the
+ *     ring.  If the ring never wrapped it is read in physical order up to
+ *     the first blank; once wrapped it is read circularly starting just
+ *     after the erased gap, so a blank in the middle does NOT end the scan.
+ *   - Clean vs crash is decided by the newest valid record (highest
+ *     sequence number), not by the header seal flag: a slot whose newest
+ *     valid record is SEALED ended cleanly; anything else did not.
+ *   - The previous boot's slot is scanned at startup with the DMU
+ *     uncorrectable-ECC bus trap disabled, so a slot left half-erased by a
+ *     power cut during an erase-ahead cannot trap the core; such reads fall
+ *     out as checksum failures (corrupt).
  *
  * Multicore (who writes what):
  *   - Any core may call NvLog_Write.  It only stamps the event and
@@ -184,7 +202,9 @@ typedef struct
     uint8  seqNum;
     uint32 data[4];         /**< 16-byte payload */
     uint32 checksum;        /**< XOR of every other 32-bit word, reserved included */
-    uint32 reserved;        /**< written as 0 */
+    uint32 reserved;        /**< Phase-2: 32-bit record sequence number (0 in
+                                 Phase-1 slots, so readers fall back to physical
+                                 order).  Covered by the checksum. */
 } NvLog_Event_t;
 
 /* ================================================================== */
@@ -252,6 +272,26 @@ typedef struct
 #define NVLOG_EVENTS_PER_SLOT  ((SLOT_SIZE - NVLOG_HEADER_SIZE) \
                                 / (uint32)sizeof(NvLog_Event_t))
 
+/* ================================================================== */
+/*  Phase-2 in-slot ring geometry                                     */
+/*                                                                    */
+/*  A slot is 8 x 4 KB sectors.  Sector 0 holds the 32-byte header    */
+/*  plus the "boot head": the first 127 records of the boot, which    */
+/*  are never recycled.  Sectors 1-7 form a ring of 896 record        */
+/*  positions that recycle oldest-first once full, so a long-running  */
+/*  boot keeps its first 127 events plus the most recent ~640-768.    */
+/*                                                                    */
+/*  Record positions are numbered 0..1022 across the whole slot:      */
+/*    0   .. 126   boot head  (sector 0, after the header)            */
+/*    127 .. 1022  ring       (sectors 1-7, 128 records each)         */
+/* ================================================================== */
+#define NVLOG_RECORDS_PER_SECTOR  (SECTOR_SIZE / EVENT_SIZE)              /* 128 */
+#define NVLOG_BOOTHEAD_RECORDS    ((SECTOR_SIZE - HEADER_SIZE) / EVENT_SIZE)/* 127 */
+#define NVLOG_RING_FIRST          NVLOG_BOOTHEAD_RECORDS                  /* 127 */
+#define NVLOG_RING_SECTORS        (SECTORS_PER_SLOT - 1u)                 /* 7   */
+#define NVLOG_RING_RECORDS        (NVLOG_RING_SECTORS * NVLOG_RECORDS_PER_SECTOR) /* 896 */
+#define NVLOG_RING_LAST           (NVLOG_RING_FIRST + NVLOG_RING_RECORDS - 1u)    /* 1022 */
+
 
 #define NVLOG_SLOT_ACTIVE   0xFFu
 /* ================================================================== */
@@ -297,10 +337,11 @@ typedef struct
 /** Result of scanning one slot. */
 typedef struct
 {
-    uint32 used;        /**< record positions before the first blank record */
+    uint32 used;        /**< record positions in use: first blank position for a
+                             linear (not-yet-wrapped) slot, else the whole slot */
     uint32 valid;       /**< records with a good checksum and non-zero type */
     uint32 corrupt;     /**< non-blank records that are not valid */
-    uint8  lastType;    /**< eventType of the last valid record (0 = none) */
+    uint8  lastType;    /**< eventType of the newest valid record (0 = none) */
 } NvLog_SlotScan_t;
 
 typedef enum
@@ -425,6 +466,20 @@ void NvLog_NoteSessionStart(void);
  */
 NvLog_Status_t NvLog_ReadSlot(uint8 slotIdx, NvLog_Event_t *pEvents,
                               uint32 maxEvents, uint32 *pCount);
+
+/**
+ * @brief  Read the most recent events of a slot, in chronological order.
+ *
+ * Returns up to maxEvents of the newest records (oldest of those first).
+ * Handles a wrapped (recycled) ring correctly, unlike a physical read.
+ *
+ * @param  slotIdx    Slot index (0-3).
+ * @param  pEvents    Output buffer for events.
+ * @param  maxEvents  Maximum events to read.
+ * @param  pCount     Output: actual number of events read.
+ */
+NvLog_Status_t NvLog_ReadRecent(uint8 slotIdx, NvLog_Event_t *pEvents,
+                                uint32 maxEvents, uint32 *pCount);
 
 /**
  * @brief  Read one record position of a slot.
