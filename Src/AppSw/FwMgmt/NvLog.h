@@ -63,11 +63,17 @@
  *     after the erased gap, so a blank in the middle does NOT end the scan.
  *   - Clean vs crash is decided by the newest valid record (highest
  *     sequence number), not by the header seal flag: a slot whose newest
- *     valid record is SEALED ended cleanly; anything else did not.
- *   - The previous boot's slot is scanned at startup with the DMU
- *     uncorrectable-ECC bus trap disabled, so a slot left half-erased by a
- *     power cut during an erase-ahead cannot trap the core; such reads fall
- *     out as checksum failures (corrupt).
+ *     valid record is SEALED ended cleanly; anything else did not.  A slot
+ *     that contains any corrupt record is reported SUSPECT instead, so a
+ *     degraded read is never silently taken as CLEAN or UNCLEAN.
+ *   - TODO (target-validated): trap-safe reading of a previous slot left
+ *     half-erased by a power cut during an erase-ahead.  A half-erased
+ *     sector read as all-zero looks blank; read with marginal ECC it fails
+ *     the checksum (SUSPECT).  An uncorrectable-ECC CPU load can still trap;
+ *     the proper fix (read that region via the DMU command interface, or a
+ *     scoped trap handler) must be designed and proven with a bench power
+ *     cut.  The earlier global DMU_HF_ECCC.TRAPDIS guard was removed: it
+ *     corrupted reads of a healthy wrapped slot.
  *
  * Multicore (who writes what):
  *   - Any core may call NvLog_Write.  It only stamps the event and

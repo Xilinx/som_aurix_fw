@@ -29,6 +29,7 @@
 #define NVLOG_VERDICT_UNCLEAN   0u
 #define NVLOG_VERDICT_CLEAN     1u
 #define NVLOG_VERDICT_EMPTY     2u
+#define NVLOG_VERDICT_SUSPECT   3u   /* corrupt records present: do not trust clean/crash */
 
 #define NVLOG_NUM_CORES         4u
 #define RING_MASK               (NVLOG_RING_ENTRIES - 1u)
@@ -510,7 +511,8 @@ static boolean prv_PosBlank(uint32 pos)
 
 static const char *prv_Verdict(const NvLog_SlotScan_t *pScan)
 {
-    if (pScan->valid == 0u) return "EMPTY";
+    if (pScan->valid == 0u)    return "EMPTY";
+    if (pScan->corrupt != 0u)  return "SUSPECT";   /* torn/corrupt records: unreliable */
     return (pScan->lastType == NVLOG_EVT_SLOT_SEALED) ? "CLEAN" : "UNCLEAN";
 }
 
@@ -1123,14 +1125,15 @@ NvLog_Status_t NvLog_Init(void)
     {
         NvLog_SlotScan_t prev;
 
-        /* A power cut during an erase-ahead can leave a sector of the
-         * previous slot half-erased.  Scan it with the uncorrectable-ECC
-         * bus trap disabled so such a read cannot trap the core. */
-        DFlash_EccGuardBegin();
+        /* Scan the previous boot's slot.  Trap-safe reading of a slot that
+         * a power cut left half-erased during an erase-ahead is a separate,
+         * target-validated task (see NvLog.h): records that do not read back
+         * cleanly fail the checksum and are counted as corrupt, which makes
+         * the verdict SUSPECT below rather than a confident CLEAN/UNCLEAN. */
         prv_Scan(bestSlot, &prev);
-        DFlash_EccGuardEnd();
         bootData[1] = bestSlot;
-        bootData[2] = (prev.valid == 0u) ? NVLOG_VERDICT_EMPTY
+        bootData[2] = (prev.valid == 0u)   ? NVLOG_VERDICT_EMPTY
+                    : (prev.corrupt != 0u) ? NVLOG_VERDICT_SUSPECT
                     : (prev.lastType == NVLOG_EVT_SLOT_SEALED) ? NVLOG_VERDICT_CLEAN
                                                                : NVLOG_VERDICT_UNCLEAN;
         bootData[3] = prev.valid;
