@@ -245,6 +245,10 @@ LDFLAGS     := \
 # -----------------------------------------------------------------------------
 # Build rules
 # -----------------------------------------------------------------------------
+# Keep 'all' the default goal regardless of which target rule appears first
+# below (the buildinfo rule precedes it).
+.DEFAULT_GOAL := all
+
 # -----------------------------------------------------------------------------
 # Build fingerprint — regenerate BuildInfo.h before any object is compiled.
 # Reproducible: SHA from git + CRC-16 over the normalized build config.

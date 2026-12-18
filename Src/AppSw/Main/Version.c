@@ -11,9 +11,15 @@
                              *                 FW_CFG_HASH / FW_GIT_BRANCH /
                              *                 FW_GIT_COMMIT_DATE */
 #include "Crc32.h"
-#include "Swap.h"
-#include "PFlash.h"
 #include "Uart_Debug.h"
+
+/* Bounds of the PROGRAMMED flash image, provided by the linker
+ * (tc387.ld .fw_fingerprint section).  We CRC only this range: reading past
+ * __fw_image_end into erased/virgin PFlash would raise an uncorrectable-ECC
+ * bus trap on TC3xx.  These mark the pfls0 (default_rom) image, which holds
+ * the full application. */
+extern const uint8 __fw_image_start[];
+extern const uint8 __fw_image_end[];
 
 /* Compute the running-image CRC at boot (1) or skip it (0). */
 #ifndef VERSION_IMAGE_CRC_ENABLE
@@ -22,6 +28,11 @@
 
 /* CRC the flash in 4 KB chunks, servicing the watchdog between chunks. */
 #define VERSION_CRC_CHUNK           4096u
+
+/* Hard safety cap on the CRC length.  pfls0 is 0x110000 (1 MB) on this device;
+ * if the linker symbols ever yield a length of 0 or > this, we SKIP the CRC
+ * rather than risk reading erased flash (which traps on TC3xx). */
+#define VERSION_IMAGE_MAX_LEN       0x110000u
 
 /* Append a "-dirty" marker to the SHA when the working tree had uncommitted
  * changes at build time.  This is still reproducible: a clean checkout of the
@@ -40,20 +51,16 @@ static boolean s_crcValid = FALSE;
 /* ================================================================== */
 
 /**
- * CRC-32 the active PFlash bank.  Erased regions read as 0xFF, so the result
- * is deterministic for a given linked image (identical build -> identical CRC).
+ * CRC-32 the programmed flash image, bounded by the linker symbols so we never
+ * read erased flash.  Deterministic for a given linked image (identical build
+ * -> identical CRC).  Covers the pfls0 application image.
  */
-static uint32 prv_CrcActiveBank(void (*keepAliveCb)(void))
+static uint32 prv_CrcImage(void (*keepAliveCb)(void))
 {
-    uint32 base = Swap_GetActiveLogicalBase();
-    uint32 size = PFLASH_BANK_A_SIZE;   /* both banks are 4 MB */
+    const uint8 *base = __fw_image_start;
+    uint32 size = (uint32)(__fw_image_end - __fw_image_start);
     uint32 off  = 0u;
     uint32 crc  = Crc32_Init();
-
-    if (base == 0u)
-    {
-        base = PFLASH_BANK_A_BASE;      /* SWAP not mapped: still PF0 */
-    }
 
     while (off < size)
     {
@@ -63,7 +70,7 @@ static uint32 prv_CrcActiveBank(void (*keepAliveCb)(void))
             chunkLen = VERSION_CRC_CHUNK;
         }
 
-        crc  = Crc32_Update(crc, (const uint8 *)(base + off), chunkLen);
+        crc  = Crc32_Update(crc, base + off, chunkLen);
         off += chunkLen;
 
         if (keepAliveCb != NULL_PTR)
@@ -82,7 +89,17 @@ static uint32 prv_CrcActiveBank(void (*keepAliveCb)(void))
 void Version_Init(void (*keepAliveCb)(void))
 {
 #if (VERSION_IMAGE_CRC_ENABLE == 1u)
-    s_imageCrc = prv_CrcActiveBank(keepAliveCb);
+    uint32 size = (uint32)(__fw_image_end - __fw_image_start);
+
+    /* Refuse to scan an implausible range (0 or beyond pfls0): reading erased
+     * flash would raise an uncorrectable-ECC bus trap. */
+    if ((size == 0u) || (size > VERSION_IMAGE_MAX_LEN))
+    {
+        s_crcValid = FALSE;
+        return;
+    }
+
+    s_imageCrc = prv_CrcImage(keepAliveCb);
     s_crcValid = TRUE;
 #else
     (void)keepAliveCb;
