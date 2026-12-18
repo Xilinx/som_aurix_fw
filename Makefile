@@ -208,13 +208,19 @@ CFLAGS_COMMON := \
 	-Wno-unused-parameter       \
 	$(INCLUDES)
 
-CFLAGS_DBG  := $(CFLAGS_COMMON) $(DEFINES_DBG) -g3 -O0
-CFLAGS_REL  := $(CFLAGS_COMMON) $(DEFINES_REL) -O2
+OPT_DBG     := -O0
+OPT_REL     := -O2
+CFLAGS_DBG  := $(CFLAGS_COMMON) $(DEFINES_DBG) -g3 $(OPT_DBG)
+CFLAGS_REL  := $(CFLAGS_COMMON) $(DEFINES_REL) $(OPT_REL)
 
 ifeq ($(CONFIG),Release)
-	CFLAGS  := $(CFLAGS_REL)
+	CFLAGS    := $(CFLAGS_REL)
+	OPT_LEVEL := $(OPT_REL)
+	CFG_DEFS  := $(DEFINES_REL) $(BOARD_DEFINE)
 else
-	CFLAGS  := $(CFLAGS_DBG)
+	CFLAGS    := $(CFLAGS_DBG)
+	OPT_LEVEL := $(OPT_DBG)
+	CFG_DEFS  := $(DEFINES_DBG) $(BOARD_DEFINE)
 endif
 
 # Assembler uses same flags as C compiler (gcc -x assembler-with-cpp)
@@ -239,6 +245,31 @@ LDFLAGS     := \
 # -----------------------------------------------------------------------------
 # Build rules
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Build fingerprint — regenerate BuildInfo.h before any object is compiled.
+# Reproducible: SHA from git + CRC-16 over the normalized build config.
+# Written only when changed (see tools/gen_buildinfo.py), so it does not
+# force needless recompiles.
+# -----------------------------------------------------------------------------
+BUILDINFO_H := Src/AppSw/Main/BuildInfo.h
+PYTHON      ?= python3
+
+.PHONY: buildinfo
+buildinfo:
+	@$(PYTHON) tools/gen_buildinfo.py \
+		--out="$(BUILDINFO_H)" \
+		--build-type="$(CONFIG)" \
+		--board="$(BOARD)" \
+		--opt="$(OPT_LEVEL)" \
+		--defines="$(CFG_DEFS)" \
+		--ldscript="$(LDSCRIPT)" \
+		--toolchain="$(CC)" \
+		--repo=.
+
+# Make every object wait for BuildInfo.h (order-only: content-change, not
+# timestamp, decides recompiles).
+$(ALL_OBJS): | buildinfo
+
 .PHONY: all clean size disasm
 
 all: $(TARGET).elf

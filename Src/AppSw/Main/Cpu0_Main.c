@@ -39,6 +39,7 @@
 #include "FwUpdate.h"
 #include "BiosRom.h"
 #include "Bist.h"
+#include "Version.h"
 #include "Platform_PinCfg.h"
 #include "Eru_FaultIsr.h"
 #include "ComHpcWdt.h"
@@ -299,14 +300,10 @@ static void prv_RunFusa(void)
     }
 }
 
-/* ================================================================== */
-/*  Firmware version string                                           */
-/* ================================================================== */
-#if defined(TARGET_EVAL_BOARD)
-#define FW_VERSION_STR  "TC387 COM-HPC Controller v0.3 [EVAL BOARD] [MULTICORE]\r\n"
-#else
-#define FW_VERSION_STR  "TC387 COM-HPC Controller v0.3 [MULTICORE]\r\n"
-#endif
+/* Firmware version / build fingerprint now lives in Version.h / Version.c
+ * (single source of truth).  The boot banner is printed via
+ * Version_PrintBanner(); the running-image CRC is computed in Version_Init()
+ * after PFlash is up. */
 
 
 
@@ -333,7 +330,7 @@ int core0_main(void)
     Stm_Init();
     Tlf35585_EarlyInit();
     Debug_Init();
-    Debug_Print("\r\n" FW_VERSION_STR);
+    Version_PrintBanner();
      g_bootTrace |= 0x2000u;
     Debug_Print("[SYS] Init: UART OK\r\n");
     Debug_Printf("[SYS] Core sync: leftover event=0x%X (%s)\r\n",
@@ -384,6 +381,11 @@ int core0_main(void)
     PFlash_RegisterKeepAliveCb(prv_FlashKeepAlive);
     Debug_Print("[SYS] Init: PFlash OK\r\n");
     Debug_Printf("[SYS] Active bank: 0x%02X\r\n", (unsigned)(Swap_GetCurrentBank()));
+
+    /* Compute the running-image CRC-32 fingerprint now that PFlash is mapped.
+     * Reuses the flash keep-alive so the TLF window watchdog stays serviced
+     * while the active bank is CRCd. */
+    Version_Init(prv_FlashKeepAlive);
     FwUpdate_Init();
     //SelfTest_PFlash();
     BootValid_Status_t bootStatus = BootValid_CheckOnStartup();

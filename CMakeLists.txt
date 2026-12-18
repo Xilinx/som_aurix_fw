@@ -261,6 +261,55 @@ if(FAULT_INJECT_ENABLE)
 endif()
 
 # =============================================================================
+# Build fingerprint — regenerate BuildInfo.h before the target is built.
+# Reproducible: git short SHA + CRC-16 over the normalized build config
+# (build type, board, opt level, -D defines, linker script, toolchain).
+# No timestamps, no __DATE__/__TIME__.  See tools/gen_buildinfo.py.
+# =============================================================================
+find_program(PYTHON3_EXECUTABLE NAMES python3 python)
+if(NOT PYTHON3_EXECUTABLE)
+    message(FATAL_ERROR "python3 required to generate BuildInfo.h")
+endif()
+
+set(BUILDINFO_H "${CMAKE_CURRENT_SOURCE_DIR}/Src/AppSw/Main/BuildInfo.h")
+
+# Mirror the compile definitions that affect the binary, for the CFG hash.
+set(_fp_defs "IFX_CFG_TC3XX_DEVICE=IFX_CFG_TC38XA")
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(_fp_opt "-O2")
+    list(APPEND _fp_defs "NDEBUG")
+else()
+    set(_fp_opt "-O0")
+    list(APPEND _fp_defs "CFG_DEBUG=1")
+endif()
+if(BOARD STREQUAL "eval")
+    list(APPEND _fp_defs "TARGET_EVAL_BOARD=1")
+else()
+    list(APPEND _fp_defs "TARGET_GP_SOM=1")
+endif()
+if(FAULT_INJECT_ENABLE)
+    list(APPEND _fp_defs "FAULT_INJECT_ENABLE=1u")
+endif()
+string(REPLACE ";" " " _fp_defs_str "${_fp_defs}")
+
+add_custom_target(buildinfo ALL
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_buildinfo.py
+        --out=${BUILDINFO_H}
+        --build-type=${CMAKE_BUILD_TYPE}
+        --board=${BOARD}
+        --opt=${_fp_opt}
+        --defines=${_fp_defs_str}
+        --ldscript=${CMAKE_CURRENT_SOURCE_DIR}/Linker/tc387.ld
+        --toolchain=${CMAKE_C_COMPILER}
+        --repo=${CMAKE_CURRENT_SOURCE_DIR}
+    BYPRODUCTS ${BUILDINFO_H}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    COMMENT "Generating build fingerprint (BuildInfo.h)"
+    VERBATIM
+)
+add_dependencies(${TARGET_NAME} buildinfo)
+
+# =============================================================================
 # Compiler flags
 # =============================================================================
 target_compile_options(${TARGET_NAME} PRIVATE

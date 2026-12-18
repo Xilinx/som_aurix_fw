@@ -13,6 +13,7 @@
 #include "FusaSpi.h"
 #include "Bist.h"
 #include "Swap.h"
+#include "Version.h"
 #include "IfxAsclin_Asc.h"
 #include <string.h>
 #include "PowerManager.h"
@@ -227,7 +228,7 @@ static void prv_CmdStatus(void)
     uint32 uptimeS = Stm_GetTimeMs() / 1000u;
 
     Debug_Print("=== System Status ===\r\n");
-    Debug_Printf("  FW: TC387 COM-HPC Controller v0.3\r\n");
+    Version_PrintFull();
     Debug_Printf("  Uptime:   %u s\r\n", (unsigned)uptimeS);
     Debug_Printf("  PM state: %u  (reset cause %u)\r\n",
                  (unsigned)g_ipcShared.pmc.pmState,
@@ -479,7 +480,7 @@ static void prv_CmdUptime(void)
 
 static void prv_CmdVersion(void)
 {
-    Debug_Printf("  TC387 COM-HPC Controller v0.3\r\n");
+    Version_PrintCompact();
 }
 
 static const char *prv_PortStateStr(UsbPd_PortState_t st)
