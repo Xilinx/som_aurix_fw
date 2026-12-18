@@ -25,8 +25,10 @@
  *                 the same commit.
  *
  *   3. Image CRC-32 is the authoritative check that the flashed bits actually
- *      changed.  Computed at boot over the active PFlash bank (erased space
- *      is 0xFF, so identical builds give identical CRCs).
+ *      changed.  Computed at BUILD time over the final image and patched into
+ *      a reserved word (tools/patch_image_crc.py); firmware only reads that
+ *      word.  No runtime flash scan — a linear read would hit erased flash and
+ *      trap on TC3xx.  Identical source+config -> identical image -> same CRC.
  *
  * Displayed format:
  *   version :  TC387 COM-HPC Controller v0.4-rc (build 1a2b3c4, cfg 9E21, img CRC 0x8F3AC11D)
@@ -60,15 +62,14 @@
 /* ================================================================== */
 
 /**
- * @brief  Compute and cache the running-image CRC-32.
+ * @brief  Version subsystem init (no-op; kept for call-site compatibility).
  *
- * CRCs the active PFlash bank in chunks, servicing the watchdog via
- * @p keepAliveCb between chunks (pass prv_FlashKeepAlive).  Call once after
- * PFlash_Init(), before the main loop.  Safe to pass NULL_PTR for keepAlive.
+ * The image CRC is baked in at build time, so there is nothing to compute at
+ * runtime and no flash is scanned.  @p keepAliveCb is ignored.
  */
 void Version_Init(void (*keepAliveCb)(void));
 
-/** @brief  Running-image CRC-32 (0 until Version_Init has run). */
+/** @brief  Build-time image CRC-32 (0xFFFFFFFF if the image was not patched). */
 uint32 Version_GetImageCrc(void);
 
 /** @brief  Boot banner: product, semantic version, build SHA + cfg hash. */

@@ -10,76 +10,42 @@
 #include "BuildInfo.h"      /* auto-generated: FW_GIT_SHA / FW_GIT_DIRTY /
                              *                 FW_CFG_HASH / FW_GIT_BRANCH /
                              *                 FW_GIT_COMMIT_DATE */
-#include "Crc32.h"
 #include "Uart_Debug.h"
 
-/* Bounds of the PROGRAMMED flash image, provided by the linker
- * (tc387.ld .fw_fingerprint section).  We CRC only this range: reading past
- * __fw_image_end into erased/virgin PFlash would raise an uncorrectable-ECC
- * bus trap on TC3xx.  These mark the pfls0 (default_rom) image, which holds
- * the full application. */
-extern const uint8 __fw_image_start[];
-extern const uint8 __fw_image_end[];
+/*
+ * Image CRC-32: computed at BUILD time over the final binary and patched into
+ * the reserved word below by tools/patch_image_crc.py (a "reserve-and-patch"
+ * step run after objcopy).  Firmware only READS this one word — it never scans
+ * flash at runtime.  That is deliberate: a linear read across the flash image
+ * would hit erased/virgin cells (section-alignment gaps, the boot-header page,
+ * the unused tail of the bank), and on TC3xx a read of never-programmed flash
+ * raises an uncorrectable-ECC bus trap (this caused an early-boot hang).
+ *
+ * Reproducible: identical source+config -> identical binary -> identical CRC.
+ * The placeholder means "not patched" (e.g. a raw ELF loaded in a debugger
+ * that skipped the post-build step); firmware then reports the CRC as n/a.
+ */
+#define FW_IMAGE_CRC_PLACEHOLDER    0xFFFFFFFFu
 
-/* Compute the running-image CRC at boot (1) or skip it (0). */
-#ifndef VERSION_IMAGE_CRC_ENABLE
-#define VERSION_IMAGE_CRC_ENABLE    1u
-#endif
-
-/* CRC the flash in 4 KB chunks, servicing the watchdog between chunks. */
-#define VERSION_CRC_CHUNK           4096u
-
-/* Hard safety cap on the CRC length.  pfls0 is 0x110000 (1 MB) on this device;
- * if the linker symbols ever yield a length of 0 or > this, we SKIP the CRC
- * rather than risk reading erased flash (which traps on TC3xx). */
-#define VERSION_IMAGE_MAX_LEN       0x110000u
+const volatile uint32 g_FwImageCrc
+    __attribute__((used, section(".fw_image_crc"))) = FW_IMAGE_CRC_PLACEHOLDER;
 
 /* Append a "-dirty" marker to the SHA when the working tree had uncommitted
- * changes at build time.  This is still reproducible: a clean checkout of the
- * same commit is never "-dirty". */
+ * changes at build time.  Still reproducible: a clean checkout of the same
+ * commit is never "-dirty". */
 #if (FW_GIT_DIRTY != 0)
 #define FW_GIT_SHA_STR              FW_GIT_SHA "-dirty"
 #else
 #define FW_GIT_SHA_STR              FW_GIT_SHA
 #endif
 
-static uint32  s_imageCrc = 0u;
-static boolean s_crcValid = FALSE;
-
 /* ================================================================== */
 /*  Private                                                           */
 /* ================================================================== */
 
-/**
- * CRC-32 the programmed flash image, bounded by the linker symbols so we never
- * read erased flash.  Deterministic for a given linked image (identical build
- * -> identical CRC).  Covers the pfls0 application image.
- */
-static uint32 prv_CrcImage(void (*keepAliveCb)(void))
+static boolean prv_CrcValid(void)
 {
-    const uint8 *base = __fw_image_start;
-    uint32 size = (uint32)(__fw_image_end - __fw_image_start);
-    uint32 off  = 0u;
-    uint32 crc  = Crc32_Init();
-
-    while (off < size)
-    {
-        uint32 chunkLen = size - off;
-        if (chunkLen > VERSION_CRC_CHUNK)
-        {
-            chunkLen = VERSION_CRC_CHUNK;
-        }
-
-        crc  = Crc32_Update(crc, base + off, chunkLen);
-        off += chunkLen;
-
-        if (keepAliveCb != NULL_PTR)
-        {
-            keepAliveCb();
-        }
-    }
-
-    return Crc32_Final(crc);
+    return (g_FwImageCrc != FW_IMAGE_CRC_PLACEHOLDER);
 }
 
 /* ================================================================== */
@@ -88,33 +54,18 @@ static uint32 prv_CrcImage(void (*keepAliveCb)(void))
 
 void Version_Init(void (*keepAliveCb)(void))
 {
-#if (VERSION_IMAGE_CRC_ENABLE == 1u)
-    uint32 size = (uint32)(__fw_image_end - __fw_image_start);
-
-    /* Refuse to scan an implausible range (0 or beyond pfls0): reading erased
-     * flash would raise an uncorrectable-ECC bus trap. */
-    if ((size == 0u) || (size > VERSION_IMAGE_MAX_LEN))
-    {
-        s_crcValid = FALSE;
-        return;
-    }
-
-    s_imageCrc = prv_CrcImage(keepAliveCb);
-    s_crcValid = TRUE;
-#else
+    /* No runtime flash scan — the image CRC is baked in at build time.
+     * Retained for call-site/API compatibility. */
     (void)keepAliveCb;
-#endif
 }
 
 uint32 Version_GetImageCrc(void)
 {
-    return s_imageCrc;
+    return g_FwImageCrc;
 }
 
 void Version_PrintBanner(void)
 {
-    /* Image CRC is not available yet at banner time (PFlash not initialised),
-     * so the banner reports the source+config identity only. */
     Debug_Printf("\r\n%s %s%s [MULTICORE]\r\n",
                  FW_PRODUCT_NAME, FW_VERSION_SEMVER, FW_BOARD_TAG);
     Debug_Printf("  build %s  cfg %s\r\n", FW_GIT_SHA_STR, FW_CFG_HASH);
@@ -122,11 +73,11 @@ void Version_PrintBanner(void)
 
 void Version_PrintCompact(void)
 {
-    if (s_crcValid)
+    if (prv_CrcValid())
     {
         Debug_Printf("  %s %s (build %s, cfg %s, img CRC 0x%08X)\r\n",
                      FW_PRODUCT_NAME, FW_VERSION_SEMVER,
-                     FW_GIT_SHA_STR, FW_CFG_HASH, (unsigned)s_imageCrc);
+                     FW_GIT_SHA_STR, FW_CFG_HASH, (unsigned)g_FwImageCrc);
     }
     else
     {
@@ -141,13 +92,13 @@ void Version_PrintFull(void)
     Debug_Printf("  FW:       %s %s%s\r\n",
                  FW_PRODUCT_NAME, FW_VERSION_SEMVER, FW_BOARD_TAG);
     Debug_Printf("  Build:    %s  (cfg %s)\r\n", FW_GIT_SHA_STR, FW_CFG_HASH);
-    if (s_crcValid)
+    if (prv_CrcValid())
     {
-        Debug_Printf("  Img CRC:  0x%08X\r\n", (unsigned)s_imageCrc);
+        Debug_Printf("  Img CRC:  0x%08X\r\n", (unsigned)g_FwImageCrc);
     }
     else
     {
-        Debug_Printf("  Img CRC:  n/a\r\n");
+        Debug_Printf("  Img CRC:  n/a (image not patched)\r\n");
     }
     /* Informational only — NOT part of the fingerprint identity. */
     Debug_Printf("  Source:   branch %s  commit %s\r\n",

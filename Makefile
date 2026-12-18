@@ -286,6 +286,8 @@ $(TARGET).elf: $(ALL_OBJS) | $(BIN_DIR)
 	@$(LD) $(LDFLAGS) -o $@ $^
 	@$(OBJCOPY) -O ihex   $@ $(TARGET).hex
 	@$(OBJCOPY) -O binary $@ $(TARGET).bin
+	@echo "[CRC] image fingerprint -> $(TARGET).hex"
+	@$(PYTHON) tools/patch_image_crc.py --elf $@ --hex $(TARGET).hex --nm $(NM)
 
 # C source -> object
 $(OBJ_DIR)/%.o: %.c

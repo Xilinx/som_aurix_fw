@@ -273,6 +273,13 @@ endif()
 
 set(BUILDINFO_H "${CMAKE_CURRENT_SOURCE_DIR}/Src/AppSw/Main/BuildInfo.h")
 
+# nm for the image-CRC patcher: prefer CMAKE_NM, else derive from the compiler.
+if(CMAKE_NM)
+    set(FP_NM "${CMAKE_NM}")
+else()
+    string(REGEX REPLACE "gcc$" "nm" FP_NM "${CMAKE_C_COMPILER}")
+endif()
+
 # Mirror the compile definitions that affect the binary, for the CFG hash.
 set(_fp_defs "IFX_CFG_TC3XX_DEVICE=IFX_CFG_TC38XA")
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -364,8 +371,12 @@ add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O binary
         $<TARGET_FILE:${TARGET_NAME}>
         $<TARGET_FILE_DIR:${TARGET_NAME}>/${TARGET_NAME}.bin
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/patch_image_crc.py
+        --elf $<TARGET_FILE:${TARGET_NAME}>
+        --hex $<TARGET_FILE_DIR:${TARGET_NAME}>/${TARGET_NAME}.hex
+        --nm  ${FP_NM}
     COMMAND ${CMAKE_SIZE} --format=berkeley $<TARGET_FILE:${TARGET_NAME}>
-    COMMENT "Generating .hex and .bin, printing size"
+    COMMENT "Generating .hex and .bin, patching image CRC, printing size"
 )
 
 # =============================================================================

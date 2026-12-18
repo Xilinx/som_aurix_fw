@@ -2169,20 +2169,17 @@ SECTIONS
     } > default_rom
 
     /*
-     * Firmware fingerprint markers (build-ID image CRC).
-     * Placed after the last flash-allocated section so __fw_image_end marks
-     * the end of the PROGRAMMED pfls0 image.  Version_Init() CRC-32s only
-     * [__fw_image_start, __fw_image_end); it must never read past this point
-     * into erased/virgin flash (TC3xx raises an uncorrectable-ECC bus trap on
-     * reads of never-programmed cells).  Zero-size section: emits no bytes.
+     * Reserved word for the build-time image CRC-32 (g_FwImageCrc).
+     * Placed after the last flash-allocated section.  tools/patch_image_crc.py
+     * computes the CRC over the final image and patches this word in the .hex
+     * and .bin after objcopy.  Firmware only reads it at runtime (no flash
+     * scan -> no risk of trapping on erased flash).
      */
-    .fw_fingerprint : FLAGS(a)
+    .fw_image_crc : FLAGS(a)
     {
         . = ALIGN(4);
-        PROVIDE(__fw_image_end = .);
+        KEEP (*(.fw_image_crc))
     } > default_rom
-    /* pfls0 base (cached). Keep in sync with MEMORY{ pfls0 } ORIGIN. */
-    PROVIDE(__fw_image_start = 0x80000000);
 
     /*
      * DWARF debug sections.
