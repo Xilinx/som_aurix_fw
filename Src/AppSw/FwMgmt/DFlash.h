@@ -8,7 +8,9 @@
  *
  * DFlash0 on TC38x:
  *   - Base address   : 0xAF000000
- *   - Total size     : 256 KB  (single-ended mode, default)
+ *   - Device size    : 512 KB (TC38x addendum datasheet).  This driver
+ *                      only accepts addresses in the first 256 KB
+ *                      (DFLASH0_SIZE); the firmware uses 148 KB of it.
  *   - Sector size    : 4 KB
  *   - Page size      : 8 bytes  (smallest programmable unit)
  *   - Erase value    : 0x00  (TriCore NVM erase state is all-zeros)
@@ -45,9 +47,8 @@
 /*  FW-MGMT-08 : SOTA metadata          4 KB  (1 sector)             */
 /*  FW-MGMT-09 : Crash log buffers    128 KB  (32 sectors, 4x32KB)   */
 /*  FW-MGMT-10 : Carrier USB config    16 KB  (4 sectors)            */
-/*             : Reserved              108 KB                         */
-/*                                    ------                          */
-/*                            Total   256 KB                          */
+/*             : Unused in driver window 108 KB                       */
+/*             : Outside driver window   256 KB (rest of DFlash0)     */
 /* ------------------------------------------------------------------ */
 
 /* SOTA metadata — boot counter, pending-update flag, image CRC */
@@ -99,20 +100,89 @@ typedef enum
     DFLASH_ERR_ERASE    = 3,   /* erase command failed / timeout      */
     DFLASH_ERR_WRITE    = 4,   /* write command failed / timeout      */
     DFLASH_ERR_VERIFY   = 5,   /* read-back mismatch after write      */
+    DFLASH_ERR_BUSY     = 6,   /* DMU busy or lock held by another core;
+                                  nothing was issued, retry later     */
+    DFLASH_ERR_TIMEOUT  = 7,   /* DMU still busy after the time limit;
+                                  driver is now degraded              */
+    DFLASH_ERR_OWNER    = 8,   /* calling core is not the DFlash0 owner;
+                                  nothing was issued                  */
 } DFlash_Status_t;
+
+/* ------------------------------------------------------------------ */
+/*  Multicore rules                                                   */
+/*                                                                    */
+/*  DFlash0 has one command owner: CPU0 from reset until the NvLog    */
+/*  handoff, CPU2 after it.  Write and erase from any other core      */
+/*  return DFLASH_ERR_OWNER.  Reads are allowed from every core.      */
+/*                                                                    */
+/*  Every write or erase runs under one lock that covers the whole    */
+/*  DMU command sequence (the DMU has one page assembly buffer; a     */
+/*  second Enter Page Mode sets SQER).  The owner takes it            */
+/*  automatically per call.  The only other user is the CPU0 NvLog    */
+/*  fallback writer, which may also command the DMU while it holds    */
+/*  the lock.                                                         */
+/*                                                                    */
+/*  Time limits come from the STM: 2 ms per page, 2 s per erase.  On  */
+/*  a timeout the driver latches "degraded" and refuses to issue any  */
+/*  new command while the DMU still reports busy.                     */
+/* ------------------------------------------------------------------ */
+#define DFLASH_PAGE_TIMEOUT_US      2000U
+#define DFLASH_ERASE_TIMEOUT_US     2000000U
 
 /* ------------------------------------------------------------------ */
 /*  Public API                                                        */
 /* ------------------------------------------------------------------ */
 
 /**
- * @brief  Initialise the DFlash driver.
+ * @brief  Initialise the DFlash driver (CPU0, after Ipc_Init).
  *
- * Currently a no-op (DMU is always available after reset), but
- * provides a hook for future mutex or state init if needed for
- * multicore.
+ * Sets CPU0 as the DFlash0 owner, frees the lock and clears the
+ * degraded latch.  The state lives in .ipc_shared, which is not
+ * zeroed by the startup code.
  */
 void DFlash_Init(void);
+
+/** @brief  Hand DFlash0 command ownership to another core (owner only). */
+void DFlash_SetOwner(uint32 coreIdx);
+
+/** @brief  Core index of the current DFlash0 command owner. */
+uint32 DFlash_GetOwner(void);
+
+/**
+ * @brief  Take the DMU lock for a multi-command sequence.
+ *
+ * Writes and erases from the lock holder run without re-taking it.
+ * @return TRUE if the caller now holds the lock (or already did).
+ */
+boolean DFlash_TryLock(void);
+
+/** @brief  Release the DMU lock (holder only). */
+void DFlash_Unlock(void);
+
+/** @brief  TRUE if the lock is held by a core other than the caller. */
+boolean DFlash_IsLockedByOther(void);
+
+/**
+ * @brief  Take the lock from a core that stopped while holding it.
+ *
+ * CPU0 fallback only.  Waits up to the erase limit for D0BUSY to
+ * clear, then issues Clear Status and Reset to Read so the
+ * interrupted sequence cannot leave page mode or error bits behind.
+ * @return TRUE if the caller now holds the lock with the DMU idle.
+ */
+boolean DFlash_BreakLock(void);
+
+/**
+ * @brief  Function called on CPU0 while it waits for the DMU, so the
+ *         TLF35585 window watchdog keeps being served during an erase.
+ */
+void DFlash_RegisterKeepAlive(void (*cb)(void));
+
+/** @brief  TRUE once a DMU timeout has been seen since DFlash_Init. */
+boolean DFlash_IsDegraded(void);
+
+/** @brief  DMU_HF_ERRSR value captured at the last failed command. */
+uint32 DFlash_GetLastErrsr(void);
 
 /**
  * @brief  Read raw bytes from DFlash0.
@@ -133,7 +203,9 @@ DFlash_Status_t DFlash_Read(uint32 addr, void *pDest, uint32 len);
  *
  * Writes in 8-byte page increments.  The caller must ensure the
  * target region has been erased first (erase value is 0x00).
- * Data smaller than a full page is zero-padded.
+ * Data smaller than a full page is zero-padded.  Each page is
+ * checked against DMU_HF_ERRSR, and the whole range is read back and
+ * compared before DFLASH_OK is returned.
  *
  * @param  addr   Absolute DFlash0 address (must be 8-byte aligned).
  * @param  pSrc   Source data in RAM.

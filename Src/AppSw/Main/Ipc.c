@@ -8,6 +8,7 @@
 #include "IfxCpu_Irq.h"
 #include <string.h>
 #include "Stm_Timer.h"
+#include "NvLog.h"
 
 /* ================================================================== */
 /*  Shared memory instance (linker places in LMU SRAM)                */
@@ -158,8 +159,12 @@ void Ipc_Init(void)
         g_dbgRing3.tail = 0u;
         g_ipcShared.voltMon.reqSeq = 0u;
         g_ipcShared.voltMon.ackSeq = 0u;
+        g_ipcShared.nvlogOwner = 0u;
         __dsync();
     }
+
+    /* NvLog producer rings must exist before CPU1/CPU3 are released. */
+    NvLog_EarlyInit();
 }
 
 void Ipc_SendCommand(Ipc_Command_t cmd, uint32 param)

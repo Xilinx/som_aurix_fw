@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dual_bank.py A.hex B.hex OUT.hex — A as-is, B's PFlash code relocated to Bank B (+0x400000)"""
+"""dual_bank.py A.hex B.hex OUT.hex — A as-is, B's 4 MB bank-A window relocated to Bank B (+0x600000)"""
 import sys
 from intelhex import IntelHex
 

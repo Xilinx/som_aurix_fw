@@ -20,6 +20,7 @@
 #include "Ifx_Types.h"
 #include "IfxCpu.h"
 #include "IfxScuWdt.h"
+#include "IfxScuRcu.h"
 #include "Ipc.h"
 #include "Clk_Cfg.h"
 #include "Port_Init.h"
@@ -38,6 +39,7 @@
 #include "FwUpdate.h"
 #include "BiosRom.h"
 #include "Bist.h"
+#include "Version.h"
 #include "Platform_PinCfg.h"
 #include "Eru_FaultIsr.h"
 #include "ComHpcWdt.h"
@@ -102,6 +104,80 @@ static void prv_OnTlfFault(void)
     __dsync();
     g_ipcShared.fusa.pmicSsSeq++;
     __dsync();
+}
+
+/* ------------------------------------------------------------------ */
+/*  AURIX reset cause                                                   */
+/*                                                                      */
+/*  SCU_RSTSTAT says which trigger produced the last reset.  It is      */
+/*  sticky across warm resets (only a cold start or RSTCON2.CLRC clears */
+/*  it), so it is captured once, printed, and cleared here - the next   */
+/*  reset then shows only its own cause.  This is what tells an         */
+/*  unexpected reboot apart: SW (a firmware-requested reset, e.g. a     */
+/*  firmware swap), SMU (a safety alarm), ESR0/ESR1 (an external reset  */
+/*  pin, e.g. from the PMIC), STMx (a timer compare), PORST/EVR*        */
+/*  (power).                                                            */
+/*  RSTCON2.USRINFO carries the 16-bit tag a software reset was given   */
+/*  (the firmware swap uses 0x0001).                                    */
+/* ------------------------------------------------------------------ */
+static uint32 s_rstStat   = 0u;
+static uint32 s_rstUsrInfo = 0u;
+static uint32 s_trapStat  = 0u;
+
+static void prv_CaptureResetCause(void)
+{
+    s_rstStat    = MODULE_SCU.RSTSTAT.U;
+    s_rstUsrInfo = (uint32)MODULE_SCU.RSTCON2.B.USRINFO;
+    s_trapStat   = MODULE_SCU.TRAPSTAT.U;
+    IfxScuRcu_clearColdResetStatus();         /* next reset starts clean */
+}
+
+static void prv_PrintResetCause(void)
+{
+    Debug_Printf("[SYS] Reset cause: RSTSTAT=0x%08X USRINFO=0x%04X "
+                 "TRAPSTAT=0x%X\r\n",
+                 (unsigned)s_rstStat, (unsigned)s_rstUsrInfo,
+                 (unsigned)s_trapStat);
+    Debug_Printf("[SYS]   triggers:%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\r\n",
+                 (s_rstStat & (1u << 16)) ? " PORST(power-on)"        : "",
+                 (s_rstStat & (1u << 23)) ? " EVRC(1.3V supply)"      : "",
+                 (s_rstStat & (1u << 24)) ? " EVR33(3.3V supply)"     : "",
+                 (s_rstStat & (1u << 25)) ? " SWD(supply watchdog)"   : "",
+                 (s_rstStat & (1u << 28)) ? " STBYR(standby reg)"     : "",
+                 (s_rstStat & (1u << 0))  ? " ESR0(external pin)"     : "",
+                 (s_rstStat & (1u << 1))  ? " ESR1(external pin)"     : "",
+                 (s_rstStat & (1u << 3))  ? " SMU(safety alarm)"      : "",
+                 (s_rstStat & (1u << 4))  ? " SW(firmware requested)" : "",
+                 (s_rstStat & (1u << 5))  ? " STM0"                   : "",
+                 (s_rstStat & (1u << 6))  ? " STM1"                   : "",
+                 (s_rstStat & (1u << 7))  ? " STM2"                   : "",
+                 (s_rstStat & (1u << 8))  ? " STM3"                   : "",
+                 (s_rstStat & (7u << 18)) ? " CB(debugger)"           : "",
+                 (s_rstStat & (3u << 26)) ? " HSM"                    : "",
+                 ((s_rstStat & 0x1F9D01FBu) == 0u) ? " (none latched)" : "");
+    if ((s_rstStat & (1u << 4)) != 0u)
+    {
+        Debug_Printf("[SYS]   software reset tag USRINFO=0x%04X "
+                     "(0x0001 = firmware swap)\r\n", (unsigned)s_rstUsrInfo);
+    }
+    else if ((s_rstStat & (1u << 16)) == 0u)
+    {
+        Debug_Print("[SYS]   NOT a power-on and NOT a firmware-requested "
+                    "reset: an unexpected reset - see triggers above\r\n");
+    }
+}
+
+/* NV-log the captured reset cause (runs after NvLog_Init()). */
+static void prv_ReportResetCause(void)
+{
+    uint32 nvData[4] = { s_rstStat, s_rstUsrInfo, s_trapStat, g_prevBootTrace };
+    boolean planned = (boolean)((s_rstStat & ((1u << 16) | (1u << 4))) != 0u);
+
+    NvLog_Write((s_rstStat & (1u << 16)) ? NVLOG_EVT_RESET_COLD
+                                         : NVLOG_EVT_RESET_WARM,
+                NVLOG_SRC_SYSTEM,
+                planned ? NVLOG_SEV_INFO : NVLOG_SEV_WARNING,
+                nvData);
 }
 
 /* Publish and NV-log the restart cause latched by Tlf35585_Init().
@@ -224,14 +300,10 @@ static void prv_RunFusa(void)
     }
 }
 
-/* ================================================================== */
-/*  Firmware version string                                           */
-/* ================================================================== */
-#if defined(TARGET_EVAL_BOARD)
-#define FW_VERSION_STR  "TC387 COM-HPC Controller v0.3 [EVAL BOARD] [MULTICORE]\r\n"
-#else
-#define FW_VERSION_STR  "TC387 COM-HPC Controller v0.3 [MULTICORE]\r\n"
-#endif
+/* Firmware version / build fingerprint now lives in Version.h / Version.c
+ * (single source of truth).  The boot banner is printed via
+ * Version_PrintBanner(); the running-image CRC is computed in Version_Init()
+ * after PFlash is up. */
 
 
 
@@ -258,13 +330,15 @@ int core0_main(void)
     Stm_Init();
     Tlf35585_EarlyInit();
     Debug_Init();
-    Debug_Print("\r\n" FW_VERSION_STR);
+    Version_PrintBanner();
      g_bootTrace |= 0x2000u;
     Debug_Print("[SYS] Init: UART OK\r\n");
     Debug_Printf("[SYS] Core sync: leftover event=0x%X (%s)\r\n",
                  (unsigned)prevSync,
                  (prevSync == 0u) ? "power-on or already clear"
                                   : "cleared; was retained across system reset");
+    prv_CaptureResetCause();
+    prv_PrintResetCause();
     UartXfer_Init();
     Debug_Print("[SYS] Init: Side UART OK\r\n");
     I2cMaster_Init();
@@ -292,18 +366,26 @@ int core0_main(void)
     /*  Phase 2: Flash + NV + SOTA (CPU0 owned)                       */
     /* ============================================================== */
     DFlash_Init();
+    DFlash_RegisterKeepAlive(prv_FlashKeepAlive);
     Debug_Print("[SYS] Init: DFlash OK\r\n");
     if (g_wdtOwner == 0u) Tlf35585_ServiceWdt();
     NvLog_Init();
     if (g_wdtOwner == 0u) Tlf35585_ServiceWdt();
     Debug_Print("[SYS] Init: NvLog OK\r\n");
     prv_ReportTlfBootCause();
+    prv_ReportResetCause();
+    (void)NvLog_Flush();                 /* CPU0's ring until the main loop drains it */
     //SelfTest_DFlash();
 
     PFlash_Init();
     PFlash_RegisterKeepAliveCb(prv_FlashKeepAlive);
     Debug_Print("[SYS] Init: PFlash OK\r\n");
     Debug_Printf("[SYS] Active bank: 0x%02X\r\n", (unsigned)(Swap_GetCurrentBank()));
+
+    /* Compute the running-image CRC-32 fingerprint now that PFlash is mapped.
+     * Reuses the flash keep-alive so the TLF window watchdog stays serviced
+     * while the active bank is CRCd. */
+    Version_Init(prv_FlashKeepAlive);
     FwUpdate_Init();
     //SelfTest_PFlash();
     BootValid_Status_t bootStatus = BootValid_CheckOnStartup();
@@ -331,6 +413,7 @@ int core0_main(void)
         Debug_Print("[BIST] POST skipped (no pending update)\r\n");
     }
     Debug_Print("[SYS] Init: POST complete\r\n");
+    (void)NvLog_Flush();
     /* On core-init timeout: g_wdtOwner stays 0 and the loop below
      * keeps servicing the TLF. FuSa init is skipped. */
 
@@ -363,6 +446,10 @@ int core0_main(void)
         }
 
         ComHpcWdt_Run();
+
+        /* Owner until CPU2 asks; then last drain + handoff; then the
+         * fallback writer check. */
+        NvLog_Run();
 
         if (g_ipcShared.uartOwner < 2u)
         {

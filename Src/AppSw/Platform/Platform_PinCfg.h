@@ -67,7 +67,7 @@ extern const AppPin_t PIN_FAN_PWM;              /* P10.1 GPIO Out */
 extern const AppPin_t PIN_CARRIER_HOT;          /* P10.2 ERUIN2 */
 extern const AppPin_t PIN_THERMTRIP_L;          /* P10.3 ERUIN3 */
 extern const AppPin_t PIN_USBC_PD_ALERT_L;      /* P10.7 ERUIN0 — wired-OR from CYPDs */
-extern const AppPin_t PIN_USBC_PD_INT_TO_APU;   /* P10.8 GPIO Out — forwards PD event to APU */
+extern const AppPin_t PIN_USBC_PD_INT;          /* P10.8 ERUIN1 — Input from APU: USBC_PD_INT (active high, cmd-complete) */
 
 
 /* ==========================================================================
@@ -113,6 +113,14 @@ extern const AppPin_t PIN_BSEL_0;               /* P22.0  GPIO In */
 extern const AppPin_t PIN_BSEL_1;               /* P22.1  GPIO In */
 extern const AppPin_t PIN_BSEL_2;               /* P22.2  GPIO In */
 extern const AppPin_t PIN_APU_ROM_SPI_SEL;      /* P22.8  GPIO Out */
+
+/* QSPI0 BIOS-ROM SPI pins — normally the QSPI0 peripheral, but on the
+ * 7D797 v0.1 board two of them (CLK, CS#) are driven as GPIO push-pull HIGH
+ * as a hardware work-around for the TXB0604RWB buffer (see BiosRom.c).
+ * TODO(7D797 v0.2): once the auto-bidirectional TXB0604RWB is replaced by a
+ *  unidirectional buffer, these can go back to Hi-Z / QSPI0 peripheral mode. */
+extern const AppPin_t PIN_AURIX_SPI_CLK;        /* P22.7  GPIO Out (v0.1 w/a) */
+extern const AppPin_t PIN_AURIX_SPI_CS_L;       /* P22.11 GPIO Out (v0.1 w/a) */
 
 /* ==========================================================================
  * COM-HPC Carrier-Side Inputs (Port 33)
@@ -161,6 +169,12 @@ extern const AppPin_t PIN_BLINK;                /* P34.4 GPIO Out */
 #define PIN_CYPD_ALERT_L        PIN_USBC_PD_ALERT_L
 #define PIN_CYPD0_INT_L         PIN_USBC_PD_ALERT_L
 #define PIN_CYPD1_INT_L         PIN_USBC_PD_ALERT_L
+/* NOTE: the PD controllers have NO hardware reset line wired to the EC on
+ * this board, so the driver resets them with the HPI software-reset command
+ * (RESET register 0x0008), not a GPIO. These aliases are kept only so the
+ * CYPD_DEVICES[] table still populates; the driver must NOT drive them. They
+ * previously pointed at the COM-HPC PLTRST# output, which resets the whole
+ * platform and the retimers, not the PD controller. Do not toggle them. */
 #define PIN_CYPD0_RESET_L       PIN_PLTRST_L
 #define PIN_CYPD1_RESET_L       PIN_PLTRST_L
 

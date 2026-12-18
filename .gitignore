@@ -42,3 +42,7 @@ Docs/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Auto-generated build fingerprint (regenerated every build; never commit so
+# the fingerprint always reflects the real commit + config of this build)
+Src/AppSw/Main/BuildInfo.h

@@ -52,7 +52,21 @@ uint32 SelfTest_UsbPdCfg(void);
 uint32 SelfTest_UsbPdHpd(void);
 uint32 SelfTest_UsbPdTopology(void); 
 uint32 SelfTest_UsbPdEdgeCases(void);
+uint32 SelfTest_UsbPdLive(void);
+uint32 SelfTest_UsbPdHandoff(void);
 uint32 SelfTest_NvLogStress(void);
+
+/** Cross-reboot NvLog check, step 1: write markers (and seal unless
+ *  seal == FALSE), then the operator resets the AURIX. */
+uint32 SelfTest_NvLogArm(boolean seal);
+
+/** Step 2, after the reset: the previous slot must hold the markers and
+ *  end CLEAN (sealed) or UNCLEAN (crash case), as armed. */
+uint32 SelfTest_NvLogVerify(void);
+
+/** Phase-2 in-slot ring: write more records than a slot holds and check
+ *  the boot head is kept, the ring recycles, and reads stay in order. */
+uint32 SelfTest_NvLogRing(void);
 
 /** CLI dispatch — called from DebugCli when user types "selftest ..." */
 void SelfTest_CliDispatch(const char *args);

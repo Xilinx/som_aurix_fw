@@ -143,6 +143,12 @@ void PowerManager_RequestColdReset(void);
 void PowerManager_RequestForcedOff(void);
 
 /**
+ * @brief Forced off because of a fault: records the cause so the
+ *        shutdown is logged as SHUTDOWN_FAULT, then as RequestForcedOff.
+ */
+void PowerManager_RequestFaultOff(PM_ResetCause_t cause);
+
+/**
  * @brief  Current TLF safe-state level.  While TRUE every power-on
  *         request is refused.  Called by CPU1 each loop from IPC.
  */

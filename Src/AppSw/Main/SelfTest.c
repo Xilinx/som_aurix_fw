@@ -23,6 +23,7 @@
 #include "UsbPd_Hpi.h"
 #include "UsbPd_Manager.h"
 #include "UsbPd_Hpd.h"
+#include "UsbPd_Handoff.h"
 #include "UsbPd_Cfg.h"
 #include "Platform_Cfg.h"
 
@@ -725,8 +726,8 @@ uint32 SelfTest_Pm(void)
     Debug_Printf("[TEST:PM] Initial state: %u\r\n", (unsigned)state);
     if (state != PM_STATE_OFF)
     {
-        Debug_Print("[TEST:PM] WARN: not in OFF — skipping transition test\r\n");
-        return 0u;  /* Not a failure, just can't test safely */
+        Debug_Print("[TEST:PM] SKIP: not in OFF — cannot run transition test safely\r\n");
+        return SELFTEST_SKIP;  /* CR-1289305: skipped, not a pass */
     }
  
     /* Request power on — will fail at PG timeout since no APU */
@@ -787,12 +788,80 @@ uint32 SelfTest_Pm(void)
     }
     else
     {
-        Debug_Printf("[TEST:PM] WARN: state=%u — PG timeout didn't fire in 2s\r\n",
+        Debug_Printf("[TEST:PM] SKIP: state=%u — PG timeout didn't fire in 2s (inconclusive)\r\n",
                      (unsigned)state);
-        /* Not necessarily a failure — PM timing may need more iterations */
+        return SELFTEST_SKIP;  /* CR-1289305: inconclusive, not a pass */
     }
- 
+
     Debug_Printf("[TEST:PM] %s\r\n", prv_Result(err));
+    return err;
+}
+
+#define NVLOG_TEST_COUNT        50u
+#define NVLOG_TEST_TAG          0x4E565453u     /* "NVTS" in data[2] */
+#define NVLOG_ARM_COUNT         8u
+#define NVLOG_ARM_TAG           0x4E564152u     /* "NVAR" in data[1] */
+
+/* Count MARKER records in a slot carrying (tagWord at tagIdx == tag) and
+ * (data[keyIdx] == key), and check they appear with data[0] = 0,1,2,... */
+static uint32 prv_NvCountMarkers(uint8 slot, uint32 tagIdx, uint32 tag,
+                                 uint32 keyIdx, uint32 key, boolean *pInOrder)
+{
+    NvLog_SlotScan_t scan;
+    NvLog_Event_t evt;
+    uint32 n;
+    uint32 found = 0u;
+
+    *pInOrder = TRUE;
+    (void)NvLog_ScanSlot(slot, &scan);
+    for (n = 0u; n < scan.used; n++)
+    {
+        if ((NvLog_ReadRecord(slot, n, &evt) == NVLOG_REC_VALID) &&
+            (evt.eventType == NVLOG_EVT_MARKER) &&
+            (evt.data[tagIdx] == tag) && (evt.data[keyIdx] == key))
+        {
+            if (evt.data[0] != found) { *pInOrder = FALSE; }
+            found++;
+        }
+    }
+    return found;
+}
+
+/* Markers present, in order, and the slot's last valid record is SEALED. */
+static uint32 prv_NvCheckSealedSlot(uint8 slot, uint32 token, const char *when)
+{
+    uint32 err = 0u;
+    boolean inOrder;
+    NvLog_SlotScan_t scan;
+    NvLog_SlotHeader_t hdr;
+    uint32 found = prv_NvCountMarkers(slot, 2u, NVLOG_TEST_TAG, 1u, token, &inOrder);
+
+    (void)NvLog_ScanSlot(slot, &scan);
+    (void)NvLog_ReadSlotHeader(slot, &hdr);
+
+    Debug_Printf("[TEST:NVLOG] %s: slot %u markers=%u/%u%s last=0x%02X "
+                 "valid=%u corrupt=%u hdr seal=%08X count=%u\r\n",
+                 when, (unsigned)slot, (unsigned)found, (unsigned)NVLOG_TEST_COUNT,
+                 inOrder ? "" : " (out of order)", (unsigned)scan.lastType,
+                 (unsigned)scan.valid, (unsigned)scan.corrupt,
+                 (unsigned)hdr.sealMagic, (unsigned)hdr.eventCount);
+
+    if ((found != NVLOG_TEST_COUNT) || !inOrder)
+    {
+        err++;
+        Debug_Printf("    FAIL: %s: markers missing or out of order\r\n", when);
+    }
+    if (scan.lastType != NVLOG_EVT_SLOT_SEALED)
+    {
+        err++;
+        Debug_Printf("    FAIL: %s: last valid record is not SEALED\r\n", when);
+    }
+    if ((hdr.sealMagic != NVLOG_SLOT_SEALED) || (hdr.eventCount == 0u) ||
+        (hdr.eventCount > scan.used))
+    {
+        err++;
+        Debug_Printf("    FAIL: %s: header seal fields not written\r\n", when);
+    }
     return err;
 }
 
@@ -800,60 +869,262 @@ uint32 SelfTest_NvLogStress(void)
 {
     uint32 err = 0u;
     NvLog_Stats_t before, after;
+    uint32 token = Stm_GetTimeMs() | 1u;
+    boolean inOrder;
+    uint8 slotBefore;
     uint32 i;
 
-    Debug_Print("[TEST:NVLOG] Stress: write 50 events, flush, verify...\r\n");
+    Debug_Print("[TEST:NVLOG] Write markers, flush, seal, re-init, read back...\r\n");
     NvLog_GetStats(&before);
+    slotBefore = before.activeSlot;
 
-    for (i = 0u; i < 50u; i++)
+    for (i = 0u; i < NVLOG_TEST_COUNT; i++)
     {
-        NvLog_WriteU32(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG,
-                       NVLOG_SEV_INFO, i);
+        uint32 d[4] = { i, token, NVLOG_TEST_TAG, 0u };
+        (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
+        if ((i % (NVLOG_RING_ENTRIES / 2u)) == ((NVLOG_RING_ENTRIES / 2u) - 1u))
+        {
+            (void)NvLog_Flush();        /* more markers than one ring holds */
+        }
     }
-
-    NvLog_Flush();
+    (void)NvLog_Flush();
     Tlf35585_ServiceWdt();
-    NvLog_GetStats(&after);
 
-    Debug_Printf("[TEST:NVLOG] Before: %u events, After: %u events\r\n",
-                 (unsigned)before.eventsInSlot,
-                 (unsigned)after.eventsInSlot);
-
-    if (after.eventsInSlot < before.eventsInSlot + 50u)
+    if (prv_NvCountMarkers(slotBefore, 2u, NVLOG_TEST_TAG, 1u, token, &inOrder)
+            != NVLOG_TEST_COUNT || !inOrder)
     {
         err++;
-        Debug_Print("[TEST:NVLOG] FAIL: event count mismatch\r\n");
+        Debug_Print("    FAIL: markers not read back from the active slot\r\n");
     }
 
-    /* Verify last event is readable */
-    Debug_Print("[TEST:NVLOG] Last 3 events:\r\n");
-    NvLog_DumpRecent(NVLOG_SLOT_ACTIVE, 3u);
-
-    /* Test seal + rotation */
     Debug_Print("[TEST:NVLOG] Sealing active slot...\r\n");
-    uint8 slotBefore = after.activeSlot;
-    NvLog_SealSlot(NVLOG_EVT_MARKER);
+    if (NvLog_SealSlot(NVLOG_EVT_MARKER) != NVLOG_OK)
+    {
+        err++;
+        Debug_Print("    FAIL: seal returned an error\r\n");
+    }
     Tlf35585_ServiceWdt();
+    err += prv_NvCheckSealedSlot(slotBefore, token, "after seal");
 
-    /* Re-init to pick up the new slot */
-    NvLog_Init();
+    /* Re-init moves to the next slot; the sealed slot must survive intact */
+    (void)NvLog_Init();
     Tlf35585_ServiceWdt();
     NvLog_GetStats(&after);
-
-    Debug_Printf("[TEST:NVLOG] Slot before=%u, after=%u\r\n",
-                 (unsigned)slotBefore, (unsigned)after.activeSlot);
-
     if (after.activeSlot == slotBefore)
     {
         err++;
-        Debug_Print("[TEST:NVLOG] FAIL: slot didn't rotate\r\n");
+        Debug_Print("    FAIL: slot didn't rotate\r\n");
     }
+    if (after.ringDrops[2] != before.ringDrops[2])
+    {
+        err++;
+        Debug_Printf("    FAIL: %u events dropped from the CPU2 ring\r\n",
+                     (unsigned)(after.ringDrops[2] - before.ringDrops[2]));
+    }
+    err += prv_NvCheckSealedSlot(slotBefore, token, "after re-init");
 
-    /* Verify old slot is readable from the new context */
-    Debug_Print("[TEST:NVLOG] Reading sealed slot:\r\n");
+    Debug_Print("[TEST:NVLOG] Sealed slot, last records:\r\n");
     NvLog_DumpRecent(slotBefore, 3u);
 
     Debug_Printf("[TEST:NVLOG] %s\r\n", prv_Result(err));
+    return err;
+}
+
+uint32 SelfTest_NvLogArm(boolean seal)
+{
+    NvLog_Stats_t st;
+    uint32 i;
+
+    NvLog_GetStats(&st);
+    for (i = 0u; i < NVLOG_ARM_COUNT; i++)
+    {
+        uint32 d[4] = { i, NVLOG_ARM_TAG, st.bootCounter, seal ? 0u : 1u };
+        (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
+    }
+    if (seal)
+    {
+        (void)NvLog_SealSlot(NVLOG_EVT_MARKER);
+    }
+    else
+    {
+        (void)NvLog_Flush();
+    }
+    Debug_Printf("[TEST:NVLOG_ARM] %u markers in slot %u (boot %u), %s.\r\n"
+                 "  Reset the AURIX now, then run: selftest nvlog-verify\r\n",
+                 (unsigned)NVLOG_ARM_COUNT, (unsigned)st.activeSlot,
+                 (unsigned)st.bootCounter, seal ? "sealed" : "NOT sealed (crash case)");
+    return 0u;
+}
+
+uint32 SelfTest_NvLogVerify(void)
+{
+    uint32 err = 0u;
+    NvLog_Stats_t st;
+    NvLog_SlotHeader_t hdr;
+    NvLog_SlotScan_t scan;
+    NvLog_Event_t evt;
+    boolean inOrder;
+    boolean expectClean = TRUE;
+    uint8 prev;
+    uint32 found;
+    uint32 n;
+
+    NvLog_GetStats(&st);
+    prev = (uint8)((st.activeSlot + SLOT_COUNT - 1u) % SLOT_COUNT);
+    (void)NvLog_ReadSlotHeader(prev, &hdr);
+    (void)NvLog_ScanSlot(prev, &scan);
+
+    found = prv_NvCountMarkers(prev, 1u, NVLOG_ARM_TAG, 2u, hdr.bootCounter, &inOrder);
+    if (found == 0u)
+    {
+        Debug_Printf("[TEST:NVLOG_VERIFY] SKIP: no armed markers in slot %u "
+                     "(run selftest nvlog-arm, then reset)\r\n", (unsigned)prev);
+        return SELFTEST_SKIP;
+    }
+    for (n = 0u; n < scan.used; n++)
+    {
+        if ((NvLog_ReadRecord(prev, n, &evt) == NVLOG_REC_VALID) &&
+            (evt.eventType == NVLOG_EVT_MARKER) && (evt.data[1] == NVLOG_ARM_TAG))
+        {
+            expectClean = (evt.data[3] == 0u);
+            break;
+        }
+    }
+
+    Debug_Printf("[TEST:NVLOG_VERIFY] slot %u boot %u: markers=%u/%u last=0x%02X "
+                 "valid=%u corrupt=%u, expecting %s\r\n",
+                 (unsigned)prev, (unsigned)hdr.bootCounter, (unsigned)found,
+                 (unsigned)NVLOG_ARM_COUNT, (unsigned)scan.lastType,
+                 (unsigned)scan.valid, (unsigned)scan.corrupt,
+                 expectClean ? "CLEAN" : "UNCLEAN");
+
+    if ((found != NVLOG_ARM_COUNT) || !inOrder)
+    {
+        err++;
+        Debug_Print("    FAIL: armed markers missing or out of order\r\n");
+    }
+    if (expectClean != (boolean)(scan.lastType == NVLOG_EVT_SLOT_SEALED))
+    {
+        err++;
+        Debug_Print("    FAIL: clean/crash verdict does not match how it was armed\r\n");
+    }
+    if (expectClean && (hdr.sealMagic != NVLOG_SLOT_SEALED))
+    {
+        err++;
+        Debug_Print("    FAIL: header seal fields missing\r\n");
+    }
+
+    Debug_Printf("[TEST:NVLOG_VERIFY] %s\r\n", prv_Result(err));
+    return err;
+}
+
+#define NVLOG_RING_TEST_COUNT   2000u   /* > boot head + 2 full ring laps */
+#define NVLOG_RING_TEST_TAG     0x4E56524Eu  /* "NVRN" in data[2] */
+
+uint32 SelfTest_NvLogRing(void)
+{
+    uint32 err = 0u;
+    NvLog_Stats_t before, after;
+    NvLog_SlotScan_t scan;
+    NvLog_Event_t buf[32];
+    uint32 token = Stm_GetTimeMs() | 1u;
+    uint32 got;
+    uint32 i;
+    uint8  slot;
+
+    Debug_Printf("[TEST:NVLOG_RING] Writing %u markers to wrap the in-slot ring...\r\n",
+                 (unsigned)NVLOG_RING_TEST_COUNT);
+    NvLog_GetStats(&before);
+    slot = before.activeSlot;
+
+    for (i = 0u; i < NVLOG_RING_TEST_COUNT; i++)
+    {
+        uint32 d[4] = { i, token, NVLOG_RING_TEST_TAG, 0u };
+        (void)NvLog_Write(NVLOG_EVT_MARKER, NVLOG_SRC_DEBUG, NVLOG_SEV_INFO, d);
+        if ((i % (NVLOG_RING_ENTRIES / 2u)) == ((NVLOG_RING_ENTRIES / 2u) - 1u))
+        {
+            (void)NvLog_Flush();            /* keep the rings from overflowing */
+            if ((i % 256u) == 255u) Tlf35585_ServiceWdt();
+        }
+    }
+    (void)NvLog_Flush();
+    Tlf35585_ServiceWdt();
+
+    (void)NvLog_ScanSlot(slot, &scan);
+    NvLog_GetStats(&after);
+
+    /* Boot head (127) kept + ring recycled to 5-6 live sectors (640-768). */
+    Debug_Printf("[TEST:NVLOG_RING] slot %u: valid=%u corrupt=%u (wrote %u)\r\n",
+                 (unsigned)slot, (unsigned)scan.valid, (unsigned)scan.corrupt,
+                 (unsigned)NVLOG_RING_TEST_COUNT);
+
+    if (scan.valid >= (NVLOG_RING_TEST_COUNT + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: ring did not recycle (nothing evicted)\r\n");
+    }
+    if ((scan.valid < (NVLOG_BOOTHEAD_RECORDS + 5u * NVLOG_RECORDS_PER_SECTOR))
+        || (scan.valid > (NVLOG_BOOTHEAD_RECORDS + NVLOG_RING_RECORDS)))
+    {
+        err++;
+        Debug_Printf("    FAIL: live count %u outside the expected %u..%u window\r\n",
+                     (unsigned)scan.valid,
+                     (unsigned)(NVLOG_BOOTHEAD_RECORDS + 5u * NVLOG_RECORDS_PER_SECTOR),
+                     (unsigned)(NVLOG_BOOTHEAD_RECORDS + NVLOG_RING_RECORDS));
+    }
+    if (after.ringDrops[2] != before.ringDrops[2])
+    {
+        err++;
+        Debug_Printf("    FAIL: %u events dropped from the CPU2 ring\r\n",
+                     (unsigned)(after.ringDrops[2] - before.ringDrops[2]));
+    }
+
+    /* Oldest records: the boot head must still start at marker 0. */
+    (void)NvLog_ReadSlot(slot, buf, 32u, &got);
+    {
+        boolean foundZero = FALSE;
+        for (i = 0u; i < got; i++)
+        {
+            if ((buf[i].eventType == NVLOG_EVT_MARKER) &&
+                (buf[i].data[2] == NVLOG_RING_TEST_TAG))
+            {
+                foundZero = (boolean)(buf[i].data[0] == 0u);
+                break;
+            }
+        }
+        if (!foundZero)
+        {
+            err++;
+            Debug_Print("    FAIL: oldest marker (0) not retained in the boot head\r\n");
+        }
+    }
+
+    /* Newest records: strictly increasing, ending at the last marker. */
+    (void)NvLog_ReadRecent(slot, buf, 32u, &got);
+    if ((got == 0u) || (buf[got - 1u].data[0] != (NVLOG_RING_TEST_COUNT - 1u)))
+    {
+        err++;
+        Debug_Printf("    FAIL: newest marker is %u, expected %u\r\n",
+                     (got == 0u) ? 0u : (unsigned)buf[got - 1u].data[0],
+                     (unsigned)(NVLOG_RING_TEST_COUNT - 1u));
+    }
+    for (i = 1u; i < got; i++)
+    {
+        if (buf[i].data[0] <= buf[i - 1u].data[0])
+        {
+            err++;
+            Debug_Print("    FAIL: recent markers not in chronological order\r\n");
+            break;
+        }
+    }
+
+    Debug_Print("[TEST:NVLOG_RING] Newest records:\r\n");
+    NvLog_DumpRecent(slot, 4u);
+
+    (void)NvLog_Init();                 /* rotate to a clean slot afterwards */
+    Tlf35585_ServiceWdt();
+
+    Debug_Printf("[TEST:NVLOG_RING] %s\r\n", prv_Result(err));
     return err;
 }
 
@@ -1118,103 +1389,81 @@ uint32 SelfTest_UsbPd(void)
     return err;
 }
 
+#define HPD_CHECK(cond, msg) \
+    do { if (!(cond)) { err++; Debug_Print("    FAIL: " msg "\r\n"); } \
+         else { Debug_Print("    OK  : " msg "\r\n"); } } while (0)
+
+/* Drives the real HPD pins: a live DP link on either port will blink.
+ * The PD's desired level is cleared; the gates are re-synced at the end. */
 uint32 SelfTest_UsbPdHpd(void)
 {
     uint32 err = 0u;
+    UsbPd_HpdStatus_t st;
 
-    Debug_Print("[TEST:HPD] HPD state machine tests...\r\n");
+    Debug_Print("[TEST:HPD] gated virtual-HPD tests...\r\n");
 
     UsbPd_Hpd_Init();
 
-    /* Scenario 1: HIGH → verify level */
+    /* Gates closed: a PD request is stored but the pin stays low. */
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_HIGH);
-    if (!UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 not HIGH after HPD_EVENT_HIGH\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 1: HIGH assert OK\r\n");
-    }
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "0xE1 with gates closed keeps HPD low");
 
-    /* Scenario 2: IRQ pulse — level should drop, then recover after Run */
+    UsbPd_Hpd_SetSocOn(TRUE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "SoC on but crossbar not in DP keeps HPD low");
+
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK(UsbPd_Hpd_GetLevel(0u) && (st.deferredRaises == 1u),
+              "deferred raise once the crossbar is confirmed in DP");
+
+    /* Each IRQ is its own pulse; the first goes out at once. */
+    Stm_DelayMs(3u);
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        /* Level is still high — IRQ didn't pull it low.
-         * The GPIO was pulled low but GetLevel reads the state flag.
-         * Check if irqPending is set instead. */
-        Debug_Print("    Scenario 2: IRQ pulse started\r\n");
-    }
-
-    /* Simulate 3ms passing, then Run should complete the pulse */
+    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK((st.irqSent == 1u) && (st.irqQueued == 1u), "two IRQs: one sent, one queued");
     Stm_DelayMs(3u);
     UsbPd_Hpd_Run();
-    if (!UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: HPD not restored after IRQ pulse\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 2: IRQ pulse + recovery OK\r\n");
-    }
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK((st.irqSent == 2u) && (st.irqQueued == 0u) && UsbPd_Hpd_GetLevel(0u),
+              "second IRQ sent on the next pass, HPD high again");
 
-    /* Scenario 3: LOW → verify deassert */
-    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_LOW);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 still HIGH after HPD_EVENT_LOW\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 3: LOW deassert OK\r\n");
-    }
+    /* Any new APU write closes the crossbar gate at once. */
+    UsbPd_Hpd_SetCrossbarDp(0u, FALSE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "crossbar leaves DP: HPD low at once");
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    HPD_CHECK(UsbPd_Hpd_GetLevel(0u), "back in DP with PD still high: HPD high");
 
-    /* Scenario 4: IRQ while LOW — should be ignored per DP spec */
+    /* IRQ while low is absorbed, not raised. */
+    UsbPd_Hpd_SetSocOn(FALSE);
     UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_IRQ);
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: IRQ while LOW raised the level\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 4: IRQ while LOW ignored OK\r\n");
-    }
+    UsbPd_Hpd_GetStatus(0u, &st);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u) && (st.irqAbsorbed == 1u),
+              "SoC off: HPD low, IRQ absorbed");
+    UsbPd_Hpd_SetSocOn(TRUE);
 
-    /* Scenario 5: Port independence — port 1 unaffected by port 0 */
+    /* 0xE2 lowers immediately; a later gate change does not raise. */
+    UsbPd_Hpd_ProcessEvent(0u, HPD_EVENT_LOW);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "0xE2 lowers HPD");
+    UsbPd_Hpd_SetCrossbarDp(0u, FALSE);
+    UsbPd_Hpd_SetCrossbarDp(0u, TRUE);
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u), "gate change with PD low does not raise");
+
+    /* Port independence. */
+    UsbPd_Hpd_SetCrossbarDp(1u, TRUE);
     UsbPd_Hpd_ProcessEvent(1u, HPD_EVENT_HIGH);
-    if (!UsbPd_Hpd_GetLevel(1u))
-    {
-        err++;
-        Debug_Print("    FAIL: port1 not HIGH\r\n");
-    }
-    if (UsbPd_Hpd_GetLevel(0u))
-    {
-        err++;
-        Debug_Print("    FAIL: port0 raised by port1 event\r\n");
-    }
-    if (err == 0u)
-        Debug_Print("    Scenario 5: Port independence OK\r\n");
+    HPD_CHECK(UsbPd_Hpd_GetLevel(1u) && !UsbPd_Hpd_GetLevel(0u), "port 1 independent of port 0");
 
-    /* Scenario 6: DeassertAll */
     UsbPd_Hpd_DeassertAll();
-    if (UsbPd_Hpd_GetLevel(0u) || UsbPd_Hpd_GetLevel(1u))
-    {
-        err++;
-        Debug_Print("    FAIL: DeassertAll didn't clear both\r\n");
-    }
-    else
-    {
-        Debug_Print("    Scenario 6: DeassertAll OK\r\n");
-    }
+    HPD_CHECK(!UsbPd_Hpd_GetLevel(0u) && !UsbPd_Hpd_GetLevel(1u), "DeassertAll lowers both");
+
+    UsbPd_Hpd_Init();
+    UsbPdManager_ResyncHpd();
 
     Debug_Printf("[TEST:HPD] %s (%u errors)\r\n", prv_Result(err), (unsigned)err);
     return err;
 }
+#undef HPD_CHECK
 
 /* ================================================================== */
 /*  TEST: Config topology switching                                   */
@@ -1693,6 +1942,7 @@ uint32 SelfTest_RunAll(void)
     RUN_TEST("TOPO",      SelfTest_UsbPdTopology);
     RUN_TEST("USBPD_EDGE", SelfTest_UsbPdEdgeCases);
     RUN_TEST("USBPD_LIVE",  SelfTest_UsbPdLive);
+    RUN_TEST("HANDOFF",     SelfTest_UsbPdHandoff);
  
 #undef RUN_TEST
  
@@ -1742,6 +1992,72 @@ uint32 SelfTest_UsbPdCfg(void)
 }
 
 
+/*
+ * Phase 3: exercise the 0xE0 PD-to-EC hand-off state machine against the APU
+ * stub, with zero stub delay so the request completes within this call.
+ *
+ * This is a bench self-test: it injects synthetic requests (testBypass path,
+ * no I2C) and steps UsbPd_Handoff_Run() by hand, so it must not be run while
+ * live PD traffic is driving the same per-port records.
+ *
+ *   1. Stub = COMPLETE, delay 0: inject -> Run -> expect IDLE, completions+1.
+ *   2. Stub = TIMEOUT,  delay 0: inject -> Run -> expect IDLE, timeouts+1.
+ */
+uint32 SelfTest_UsbPdHandoff(void)
+{
+    uint32 err = 0u;
+    uint8  i;
+    UsbPd_HofStatus_t before;
+    UsbPd_HofStatus_t after;
+    uint8  pl[USBPD_HOF_PAYLOAD_LEN] = { 0u, 0x01u, 0x00u, 0x00u, 0x00u };
+
+    Debug_Print("[TEST:HOF] 0xE0 hand-off state machine (APU stubbed)...\r\n");
+
+    /* --- Completion path --- */
+    UsbPd_Handoff_GetStatus(0u, &before);
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_COMPLETE, 0u);
+    UsbPd_Handoff_InjectRequest(0u, pl);
+    for (i = 0u; i < 4u; i++) { UsbPd_Handoff_Run(); }
+    UsbPd_Handoff_GetStatus(0u, &after);
+    if (after.state != USBPD_HOF_IDLE)
+    {
+        err++;
+        Debug_Printf("    FAIL complete: state=%u (want IDLE)\r\n",
+                     (unsigned)after.state);
+    }
+    if (after.completions != (before.completions + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: completion not counted\r\n");
+    }
+
+    /* --- Timeout path --- */
+    UsbPd_Handoff_GetStatus(0u, &before);
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_TIMEOUT, 0u);
+    UsbPd_Handoff_InjectRequest(0u, pl);
+    for (i = 0u; i < 4u; i++) { UsbPd_Handoff_Run(); }
+    UsbPd_Handoff_GetStatus(0u, &after);
+    if (after.state != USBPD_HOF_IDLE)
+    {
+        err++;
+        Debug_Printf("    FAIL timeout: state=%u (want IDLE)\r\n",
+                     (unsigned)after.state);
+    }
+    if (after.timeouts != (before.timeouts + 1u))
+    {
+        err++;
+        Debug_Print("    FAIL: timeout not counted\r\n");
+    }
+
+    /* Restore the default stub (complete, 20 ms) so later tests/live use
+     * the normal behaviour. */
+    UsbPd_Handoff_SetApuStub(USBPD_APU_STUB_COMPLETE, 20u);
+
+    Debug_Printf("[TEST:HOF] %s\r\n", prv_Result(err));
+    return err;
+}
+
+
 
 
 /* ================================================================== */
@@ -1769,13 +2085,26 @@ void SelfTest_CliDispatch(const char *args)
     else if (prv_StrEq(args, "fusa-live"))
         SelfTest_FusaLive();
     else if (prv_StrEq(args, "fusa-alert"))
-        SelfTest_FusaLive();
+        SelfTest_FusaAlert();
     else if (prv_StrEq(args, "fwup"))
         SelfTest_FwUpdate();
     else if (prv_StrEq(args, "updconf"))
         SelfTest_UsbPdCfg();
     else if (prv_StrEq(args, "usbpd_live"))
         SelfTest_UsbPdLive();
+    else if (prv_StrEq(args, "handoff"))
+        SelfTest_UsbPdHandoff();
+    else if (prv_StrEq(args, "nvlog"))
+        SelfTest_NvLogStress();
+    else if (prv_StrEq(args, "nvlog-arm"))
+        SelfTest_NvLogArm(TRUE);
+    else if (prv_StrEq(args, "nvlog-arm-crash"))
+        SelfTest_NvLogArm(FALSE);
+    else if (prv_StrEq(args, "nvlog-verify"))
+        SelfTest_NvLogVerify();
+    else if (prv_StrEq(args, "nvlog-ring"))
+        SelfTest_NvLogRing();
     else
-        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fwup|fusa-alert|fusa-alive]\r\n");
+        Debug_Print("  Usage: selftest [all|crc|sota|swap|fusa|pm|usbpd|fusa-live|fusa-alert|fwup|updconf|usbpd_live|handoff"
+                    "|nvlog|nvlog-arm|nvlog-arm-crash|nvlog-verify|nvlog-ring]\r\n");
 }

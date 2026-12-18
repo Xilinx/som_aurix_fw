@@ -82,7 +82,7 @@ static void prv_CheckFusaFaults(void)
             if ((PowerManager_GetState() == PM_STATE_ON) &&
                 !PowerManager_TransitionPending())          /* SLP_S3/S5 or APU_RESET_L active */
             {
-                PowerManager_RequestForcedOff();
+                PowerManager_RequestFaultOff(PM_RESET_CAUSE_VOLTAGE);
             }
             break;
         default:

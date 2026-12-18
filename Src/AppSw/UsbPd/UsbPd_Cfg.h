@@ -25,7 +25,8 @@ typedef struct
     uint8        i2cAddr;   /* 7-bit I2C address */
     uint8        i2cBus;    /* 0 = I2C0, 1 = I2C1 */
     AppPin_t     intPin;    /* INT_L — active low input  */
-    AppPin_t     resetPin;  /* RESET_L — active low output */
+    AppPin_t     resetPin;  /* not wired on this board; never driven (see
+                             * PIN_CYPD0_RESET_L in Platform_PinCfg.h) */
     const char  *name;      /* for debug logging */
 } Cypd_DevCfg_t;
 

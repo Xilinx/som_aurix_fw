@@ -96,7 +96,7 @@ const AppPin_t PIN_FAN_PWM              = {11u, 13u};  /* P11.13 */
 
 /* USB PD (stubs — no CYPD6129 on eval) */
 const AppPin_t PIN_USBC_PD_ALERT_L      = {13u,  0u};  /* P13.0 */
-const AppPin_t PIN_USBC_PD_INT_TO_APU   = {13u,  1u};  /* P13.1 */
+const AppPin_t PIN_USBC_PD_INT          = {13u,  1u};  /* P13.1 (eval) */
 const AppPin_t PIN_DP2_HPD              = {13u,  2u};  /* P13.2 */
 const AppPin_t PIN_DP3_HPD              = {13u,  3u};  /* P13.3 */
 
@@ -119,6 +119,8 @@ const AppPin_t PIN_BSEL_0               = {22u,  0u};  /* P22.0 */
 const AppPin_t PIN_BSEL_1               = {22u,  1u};  /* P22.1 */
 const AppPin_t PIN_BSEL_2               = {22u,  2u};  /* P22.2 */
 const AppPin_t PIN_APU_ROM_SPI_SEL      = {22u,  3u};  /* P22.3 */
+const AppPin_t PIN_AURIX_SPI_CLK        = {22u,  7u};  /* P22.7  QSPI0 CLK */
+const AppPin_t PIN_AURIX_SPI_CS_L       = {22u, 11u};  /* P22.11 QSPI0 CS# */
 
 /* Misc */
 const AppPin_t PIN_BLINK                = {34u,  4u};  /* P34.4 */
@@ -179,7 +181,7 @@ const AppPin_t PIN_FAN_PWM            = {10u,  1u};
 const AppPin_t PIN_CARRIER_HOT        = {10u,  2u};
 const AppPin_t PIN_THERMTRIP_L        = {10u,  3u};
 const AppPin_t PIN_USBC_PD_ALERT_L    = {10u,  7u};
-const AppPin_t PIN_USBC_PD_INT_TO_APU = {10u,  8u};
+const AppPin_t PIN_USBC_PD_INT        = {10u,  8u};
 
 /* ==========================================================================
  * APU APML Interface (Port 11)
@@ -224,6 +226,8 @@ const AppPin_t PIN_BSEL_0             = {22u,  0u};
 const AppPin_t PIN_BSEL_1             = {22u,  1u};
 const AppPin_t PIN_BSEL_2             = {22u,  2u};
 const AppPin_t PIN_APU_ROM_SPI_SEL    = {22u,  8u};
+const AppPin_t PIN_AURIX_SPI_CLK      = {22u,  7u};   /* P22.7  QSPI0 CLK */
+const AppPin_t PIN_AURIX_SPI_CS_L     = {22u, 11u};   /* P22.11 QSPI0 CS# */
 
 /* ==========================================================================
  * COM-HPC Carrier-Side Inputs (Port 33)

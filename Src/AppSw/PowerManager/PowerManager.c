@@ -20,6 +20,7 @@
 #include "ComHpcWdt.h"
 #include "IfxCpu.h"
 #include "I2c_Master.h"
+#include "NvLog.h"
 
 /* ---- Private state ------------------------------------------------------- */
 
@@ -36,6 +37,19 @@ static volatile uint32 s_thermtripCount = 0u; /* THERMTRIP events acted on */
 static uint8      s_rstBtnDebounce     = 0u;
 static uint8           s_retryCount    = 0u;
 static PM_ResetCause_t s_resetCause    = PM_RESET_CAUSE_NONE;
+
+/* Why the current session is ending; decides the SHUTDOWN_x event and
+ * whether the NvLog slot is sealed when PM reaches OFF/S5/FAULT. */
+typedef enum
+{
+    PM_OFF_GRACEFUL = 0u,   /* host SLP_S5 */
+    PM_OFF_OPERATOR,        /* poweroff command */
+    PM_OFF_FORCED,          /* forceoff, PWRBTN held */
+    PM_OFF_THERMAL,         /* THERMTRIP -> S5 */
+    PM_OFF_FAULT,           /* PG/VIN loss, UV/OV, TLF safe state */
+    PM_OFF_REBOOT,          /* cold reset: parks at S5 and powers on again */
+} PM_OffKind_t;
+static PM_OffKind_t s_offKind = PM_OFF_GRACEFUL;
 static PM_ResetCause_t s_pendingCause  = PM_RESET_CAUSE_NONE;
 static uint8 s_pwrBtnDebounce = 0u;
 
@@ -520,9 +534,62 @@ static boolean prv_BiosRomValidate(void)
     return TRUE;
 }
 
+static boolean prv_IsResting(PM_State_t st)
+{
+    return (st == PM_STATE_OFF) || (st == PM_STATE_S5) || (st == PM_STATE_FAULT);
+}
+
+/*
+ * Log every transition.  Leaving a resting state starts a session;
+ * entering one from a powered state ends it: log why, and ask the
+ * NvLog owner to seal (once per session, never on a cold reset).
+ * Runs on CPU1 (or CPU2 in the PM self-test): ring pushes and
+ * requests only, nothing here waits for DFlash.
+ */
+static void prv_LogTransition(PM_State_t from, PM_State_t to)
+{
+    uint32 data[4] = { (uint32)from, (uint32)to, (uint32)s_resetCause, (uint32)s_retryCount };
+
+    if (prv_IsResting(from) && !prv_IsResting(to))
+    {
+        NvLog_NoteSessionStart();
+        s_offKind = PM_OFF_GRACEFUL;
+    }
+
+    (void)NvLog_Write(NVLOG_EVT_STATE_CHANGE, NVLOG_SRC_POWER, NVLOG_SEV_INFO, data);
+
+    if (!prv_IsResting(from) && prv_IsResting(to))
+    {
+        uint8 evt;
+        uint8 sev;
+
+        if (to == PM_STATE_FAULT)
+        {
+            s_offKind = PM_OFF_FAULT;
+        }
+        switch (s_offKind)
+        {
+            case PM_OFF_OPERATOR: evt = NVLOG_EVT_SHUTDOWN_OPERATOR; sev = NVLOG_SEV_INFO;    break;
+            case PM_OFF_FORCED:   evt = NVLOG_EVT_SHUTDOWN_FORCED;   sev = NVLOG_SEV_WARNING; break;
+            case PM_OFF_THERMAL:  evt = NVLOG_EVT_SHUTDOWN_THERMAL;  sev = NVLOG_SEV_ERROR;   break;
+            case PM_OFF_FAULT:    evt = NVLOG_EVT_SHUTDOWN_FAULT;    sev = NVLOG_SEV_ERROR;   break;
+            case PM_OFF_REBOOT:   evt = 0u;                          sev = NVLOG_SEV_INFO;    break;
+            default:              evt = NVLOG_EVT_SHUTDOWN_GRACEFUL; sev = NVLOG_SEV_INFO;    break;
+        }
+        if (evt != 0u)
+        {
+            (void)NvLog_Write(evt, NVLOG_SRC_POWER, sev, data);
+            (void)NvLog_RequestSeal(evt);
+        }
+    }
+
+    NvLog_RequestFlush();
+}
+
 static void prv_SetState(PM_State_t newState)
 {
     Debug_Printf("[PM] %d -> %d\r\n", (int)s_state, (int)newState);
+    prv_LogTransition(s_state, newState);
     s_state = newState;
 #if (PM_UART_HANDOFF_AFTER_ON_MS > 0u)
     if (newState == PM_STATE_ON)
@@ -566,6 +633,7 @@ static void prv_GoToS5(void)
 {
     Debug_Print("[PM] THERMTRIP asserted — suspending to S5 "
                 "(Group B + EFUSE remain on)\r\n");
+    s_offKind = PM_OFF_THERMAL;
 
     /* Secure APU and deassert PWRGD before touching rails. */
     prv_UartClaimByAurix();
@@ -652,7 +720,7 @@ static void prv_OnPgFault(const PwrRail_Cfg_t *rail, uint8 railIdx)
 
 /* Enable a rail group: assert group enable on first entry (assertEnable==TRUE),
  * then check each rail's individual PG. Returns FALSE on any PG timeout. */
-static boolean prv_RampGroup(const PwrRail_Cfg_t *rails, uint8 count)
+static boolean prv_RampGroup(const PwrRail_Cfg_t *rails, uint8 count, uint8 *pFailIdx)
 {
     /* Declare all locals at top of block (C89). */
     uint8 i;
@@ -674,6 +742,7 @@ static boolean prv_RampGroup(const PwrRail_Cfg_t *rails, uint8 count)
                                 &failIdx))
         {
             Debug_Printf("[PM] TIMEOUT: PG not asserted for %s\r\n", rails[i].name);
+            if (pFailIdx != NULL_PTR) { *pFailIdx = i; }  /* CR-1289306: the rail that timed out */
             return FALSE;
         }
     }
@@ -752,6 +821,7 @@ static void prv_PulsePwrBtnWarm(void)
 static void prv_EmergencyShutdown(PM_ResetCause_t cause)
 {
     s_resetCause = cause;
+    s_offKind    = (cause == PM_RESET_CAUSE_HOST_REQUEST) ? PM_OFF_FORCED : PM_OFF_FAULT;
     s_coldBoot = FALSE;
     prv_AssertApuReset();
     prv_UartClaimByAurix();
@@ -820,6 +890,7 @@ void PowerManager_RequestPowerOn(void)
 
 void PowerManager_RequestPowerOff(void)
 {
+    if (!prv_IsResting(s_state)) { s_offKind = PM_OFF_OPERATOR; }
     s_powerOffReq = TRUE;
     s_suppressResetDetect = TRUE;
 }
@@ -827,6 +898,7 @@ void PowerManager_RequestPowerOff(void)
 void PowerManager_Run(void)
 {
     boolean thermtripLocal;
+    uint8   rampFailIdx = 0u;   /* CR-1289306: which rail in a group timed out */
     prv_MirrorResetSignals();
     /* --- Atomic capture of ISR flag ---
      * Disable interrupts so that no ISR can set the flag between
@@ -973,20 +1045,20 @@ void PowerManager_Run(void)
         /* ------------------------------------------------------------------ */
         /* Stage 0: 12V EFUSE */
         case PM_STATE_RAMP_ALW:
-            if (!prv_RampGroup(PM_RAILS_EFUSE, PM_RAIL_EFUSE_COUNT))
+            if (!prv_RampGroup(PM_RAILS_EFUSE, PM_RAIL_EFUSE_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_EFUSE[0], 0u);
+                prv_OnPgFault(&PM_RAILS_EFUSE[rampFailIdx], rampFailIdx);
                 break;
             }
 //          prv_SetState(PM_STATE_RAMP_S5);
             prv_SetState(PM_STATE_RAMP_VR3V3);
             break;
         case PM_STATE_RAMP_VR3V3:
-            if (!prv_RampGroup(PM_RAILS_VR3V3, PM_RAIL_VR3V3_COUNT))
+            if (!prv_RampGroup(PM_RAILS_VR3V3, PM_RAIL_VR3V3_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_VR3V3[0], 0u);
+                prv_OnPgFault(&PM_RAILS_VR3V3[rampFailIdx], rampFailIdx);
                 break;
             }
             Debug_Print("[PM] VR_APU_3V3 stable (standby rail).\r\n");
@@ -996,10 +1068,10 @@ void PowerManager_Run(void)
         /* ------------------------------------------------------------------ */
         /* Stage 1: Group B — S5 rails (MISC, 1V2, 1V8 + 3V3 pre-check) */
         case PM_STATE_RAMP_S5:
-            if (!prv_RampGroup(PM_RAILS_GRP_B, PM_RAIL_GRP_B_COUNT))
+            if (!prv_RampGroup(PM_RAILS_GRP_B, PM_RAIL_GRP_B_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_GRP_B[0], 0u);
+                prv_OnPgFault(&PM_RAILS_GRP_B[rampFailIdx], rampFailIdx);
                 break;
             }
 
@@ -1047,10 +1119,10 @@ void PowerManager_Run(void)
                 prv_OnPgFault(NULL_PTR, 0u);
                 break;
             }
-            if (!prv_RampGroup(PM_RAILS_GRP_C, PM_RAIL_GRP_C_COUNT))
+            if (!prv_RampGroup(PM_RAILS_GRP_C, PM_RAIL_GRP_C_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_GRP_C[0], 0u);
+                prv_OnPgFault(&PM_RAILS_GRP_C[rampFailIdx], rampFailIdx);
                 break;
             }
 
@@ -1068,10 +1140,10 @@ void PowerManager_Run(void)
                 prv_OnPgFault(NULL_PTR, 0u);
                 break;
             }
-            if (!prv_RampGroup(PM_RAILS_GRP_D, PM_RAIL_GRP_D_COUNT))
+            if (!prv_RampGroup(PM_RAILS_GRP_D, PM_RAIL_GRP_D_COUNT, &rampFailIdx))
             {
                 s_pendingCause = PM_RESET_CAUSE_PG_TIMEOUT;
-                prv_OnPgFault(&PM_RAILS_GRP_D[0], 0u);
+                prv_OnPgFault(&PM_RAILS_GRP_D[rampFailIdx], rampFailIdx);
                 break;
             }
             if (s_coldBoot)
@@ -1574,6 +1646,7 @@ void PowerManager_RequestForcedOff(void)
     if (s_state == PM_STATE_OFF) { return; }
 
     Debug_Print("[PM] Forced off requested\r\n");
+    if (s_offKind != PM_OFF_FAULT) { s_offKind = PM_OFF_FORCED; }
     prv_AssertApuReset();          /* COLD_RST / SYS_RESET_L asserted, as at Init */
     prv_UartClaimByAurix();
     prv_DeassertPwrgd();
@@ -1603,7 +1676,15 @@ void PowerManager_OnPmicSafeState(void)
     if (s_state == PM_STATE_OFF) { return; }
 
     Debug_Print("[PM] TLF safe state - forcing power off\r\n");
-    s_resetCause = PM_RESET_CAUSE_PMIC;
+    PowerManager_RequestFaultOff(PM_RESET_CAUSE_PMIC);
+}
+
+void PowerManager_RequestFaultOff(PM_ResetCause_t cause)
+{
+    if (s_state == PM_STATE_OFF) { return; }
+
+    s_resetCause = cause;
+    s_offKind    = PM_OFF_FAULT;
     PowerManager_RequestForcedOff();
 }
 
@@ -1621,6 +1702,7 @@ void PowerManager_RequestColdReset(void)
     if (s_state == PM_STATE_ON)
     {
         Debug_Print("[PM] Cold reset requested\r\n");
+        s_offKind = PM_OFF_REBOOT;
         VoltMon_Disable();        /* ADD: suppress faults during teardown + re-ramp */
         I2cMaster_OnLeaveS0();
         ComHpcWdt_Disable();      /* ADD: suppress WDT during reset cycle */
