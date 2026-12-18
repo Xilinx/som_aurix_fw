@@ -150,6 +150,41 @@ void Port_Init(void)
     initInputPD(&PIN_BSEL_0);
     initInputPD(&PIN_BSEL_1);
     initInputPD(&PIN_BSEL_2);
+
+    /* ---- 7D797 v0.1 BIOS-SPI buffer work-around ------------------------- *
+     * The v0.1 board inserts an auto-bidirectional TXB0604RWB level buffer
+     * on the BIOS SPI bus (U61).  If AURIX_SPI_CLK (P22.7) and
+     * AURIX_SPI_CS# (P22.11) are left floating/Hi-Z, the upstream TXU0304
+     * (U52) drives the buffer's A-side LOW.  The TXB0604 then latches
+     * BUF_SPI_CLK / BUF_SPI_CS# LOW with its ~4k keeper, and a weak APU-side
+     * pull-up can no longer pull BUF_SPI_CS# back HIGH when the mux returns
+     * to the APU boot SPI -> the APU fails to boot.
+     *
+     * Fix (per Hans, HW request 7D797 v0.1): drive P22.7 and P22.11 as
+     * push-pull outputs HIGH *before* AURIX_SPI_SEL (P22.8) is ever switched,
+     * so the buffer stays latched HIGH across every mux toggle.
+     *
+     * NOTE: Pn_OUT resets to 0, so setPinHigh() is issued BEFORE
+     * setPinModeOutput() to avoid a ~ns LOW glitch that the fast buffer would
+     * otherwise latch.  initOutput() sets mode first, so we drive the level
+     * explicitly here instead of calling it.
+     *
+     * TODO(7D797 v0.2): HW will replace the TXB0604RWB with a unidirectional
+     *  buffer; this GPIO work-around can then be removed and P22.7/P22.11
+     *  returned to Hi-Z / QSPI0 peripheral mode. */
+    {
+        Ifx_P *clkPort = AppPin_GetPort(PIN_AURIX_SPI_CLK.portIdx);
+        Ifx_P *csPort  = AppPin_GetPort(PIN_AURIX_SPI_CS_L.portIdx);
+        IfxPort_setPinHigh(clkPort, PIN_AURIX_SPI_CLK.pinIdx);
+        IfxPort_setPinHigh(csPort,  PIN_AURIX_SPI_CS_L.pinIdx);
+        IfxPort_setPinModeOutput(clkPort, PIN_AURIX_SPI_CLK.pinIdx,
+                                 IfxPort_OutputMode_pushPull,
+                                 IfxPort_OutputIdx_general);
+        IfxPort_setPinModeOutput(csPort, PIN_AURIX_SPI_CS_L.pinIdx,
+                                 IfxPort_OutputMode_pushPull,
+                                 IfxPort_OutputIdx_general);
+    }
+
 //  initOutput(&PIN_APU_ROM_SPI_SEL, FALSE);
     initOutput(&PIN_APU_ROM_SPI_SEL, TRUE);
 

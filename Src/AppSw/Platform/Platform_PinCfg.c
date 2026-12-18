@@ -119,6 +119,8 @@ const AppPin_t PIN_BSEL_0               = {22u,  0u};  /* P22.0 */
 const AppPin_t PIN_BSEL_1               = {22u,  1u};  /* P22.1 */
 const AppPin_t PIN_BSEL_2               = {22u,  2u};  /* P22.2 */
 const AppPin_t PIN_APU_ROM_SPI_SEL      = {22u,  3u};  /* P22.3 */
+const AppPin_t PIN_AURIX_SPI_CLK        = {22u,  7u};  /* P22.7  QSPI0 CLK */
+const AppPin_t PIN_AURIX_SPI_CS_L       = {22u, 11u};  /* P22.11 QSPI0 CS# */
 
 /* Misc */
 const AppPin_t PIN_BLINK                = {34u,  4u};  /* P34.4 */
@@ -224,6 +226,8 @@ const AppPin_t PIN_BSEL_0             = {22u,  0u};
 const AppPin_t PIN_BSEL_1             = {22u,  1u};
 const AppPin_t PIN_BSEL_2             = {22u,  2u};
 const AppPin_t PIN_APU_ROM_SPI_SEL    = {22u,  8u};
+const AppPin_t PIN_AURIX_SPI_CLK      = {22u,  7u};   /* P22.7  QSPI0 CLK */
+const AppPin_t PIN_AURIX_SPI_CS_L     = {22u, 11u};   /* P22.11 QSPI0 CS# */
 
 /* ==========================================================================
  * COM-HPC Carrier-Side Inputs (Port 33)

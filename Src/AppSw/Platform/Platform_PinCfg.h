@@ -114,6 +114,14 @@ extern const AppPin_t PIN_BSEL_1;               /* P22.1  GPIO In */
 extern const AppPin_t PIN_BSEL_2;               /* P22.2  GPIO In */
 extern const AppPin_t PIN_APU_ROM_SPI_SEL;      /* P22.8  GPIO Out */
 
+/* QSPI0 BIOS-ROM SPI pins — normally the QSPI0 peripheral, but on the
+ * 7D797 v0.1 board two of them (CLK, CS#) are driven as GPIO push-pull HIGH
+ * as a hardware work-around for the TXB0604RWB buffer (see BiosRom.c).
+ * TODO(7D797 v0.2): once the auto-bidirectional TXB0604RWB is replaced by a
+ *  unidirectional buffer, these can go back to Hi-Z / QSPI0 peripheral mode. */
+extern const AppPin_t PIN_AURIX_SPI_CLK;        /* P22.7  GPIO Out (v0.1 w/a) */
+extern const AppPin_t PIN_AURIX_SPI_CS_L;       /* P22.11 GPIO Out (v0.1 w/a) */
+
 /* ==========================================================================
  * COM-HPC Carrier-Side Inputs (Port 33)
  * ========================================================================== */
