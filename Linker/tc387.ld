@@ -2175,7 +2175,14 @@ SECTIONS
      * and .bin after objcopy.  Firmware only reads it at runtime (no flash
      * scan -> no risk of trapping on erased flash).
      */
-    .fw_image_crc : FLAGS(a)
+    /*
+     * No explicit FLAGS(): g_FwImageCrc is declared 'const volatile', so the
+     * compiler marks the input section writable (awl).  Letting ld derive the
+     * output-section flags from the input avoids an "incompatible section
+     * flags" warning.  The word still lands in flash (> default_rom) and is
+     * emitted into the image; the SHF_WRITE bit is only ELF metadata.
+     */
+    .fw_image_crc :
     {
         . = ALIGN(4);
         KEEP (*(.fw_image_crc))

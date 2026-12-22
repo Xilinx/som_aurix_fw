@@ -102,18 +102,21 @@ uint8 UsbPd_ApuIf_Addr(uint8 devIdx);
 /** @brief Type-1 write of exactly 5 bytes to the target for @p devIdx. */
 I2c_Status_t UsbPd_ApuIf_WriteType1(uint8 devIdx, const uint8 *payload5);
 
-/** @brief Type-5 read (interrupt status). Does not touch the crossbar mirror:
- *         Type-5 b7 is only a hint to re-read Type-3. */
+/** @brief Type-5 read (interrupt status). Never touches the crossbar mirror;
+ *         Type-5 b7 is a real-time level, not an interrupt source. */
 I2c_Status_t UsbPd_ApuIf_ReadIntStatus(uint8 devIdx, uint8 *pStatus);
 
-/** @brief Type-3 read (USB PD and port status). Updates the crossbar mirror. */
+/** @brief Type-3 read (USB PD and port status). Does NOT move the crossbar
+ *         mirror: only an interrupt-driven read inside Service() may. */
 I2c_Status_t UsbPd_ApuIf_ReadPortStatus(uint8 devIdx, uint8 *p3);
 
 /**
- * @brief Service the target for @p devIdx: Type-5 read, then a Type-3 read if
- *        any port/status source is set or Type-5 b7 disagrees with the
- *        mirrored Type-3 crossbar bit, and a Type-4 read if the mailbox
- *        source is set, so USBC_PD_INT can de-assert.
+ * @brief Service the target for @p devIdx: always a Type-5 read, then a Type-3
+ *        read only if a port/status source (b0/b1/b2) is set, and a Type-4
+ *        read if the mailbox source is set, so USBC_PD_INT can de-assert.
+ *        The crossbar mirror is refreshed from the Type-3 read, and only when
+ *        the command status for @p index is not "in progress" (guide 57239
+ *        5.1.2 / 5.1.3.1).
  * @param index  Type-1 Index whose command status is decoded into @p out.
  */
 I2c_Status_t UsbPd_ApuIf_Service(uint8 devIdx, uint8 index,
@@ -127,10 +130,17 @@ boolean UsbPd_ApuIf_IntAsserted(void);
 
 /**
  * @brief Crossbar-Ready for @p devIdx as used by the write gate: the forced
- *        value if one is set, else a fresh Type-3 read of byte0 b6. Type-5 b7
- *        never opens the gate. Returns FALSE if the read fails.
+ *        value if one is set, else the mirror (Type-3 b6). In AUTO mode this
+ *        services the target first (Type-5, plus Type-3 only on a pending
+ *        source) so the mirror is current, but it never does an
+ *        unconditional Type-3 read.
  */
 boolean UsbPd_ApuIf_IsCrossbarReady(uint8 devIdx);
+
+/** @brief Clear the Crossbar-Ready mirror for @p devIdx (no I2C). Call on APU
+ *         reset so the gate stays closed until the APU re-announces readiness
+ *         via an interrupt. */
+void UsbPd_ApuIf_ClearCrossbarMirror(uint8 devIdx);
 
 /** @brief Last mirrored Crossbar-Ready for @p devIdx (no I2C). */
 boolean UsbPd_ApuIf_GetCrossbarMirror(uint8 devIdx);

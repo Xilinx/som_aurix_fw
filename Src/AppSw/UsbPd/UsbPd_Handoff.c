@@ -1442,6 +1442,13 @@ void UsbPd_Handoff_OnApuReady(boolean ready)
             s_hof[i].replayPending = TRUE;
             s_hof[i].tReplayPollMs = Stm_GetTimeMs() - USBPD_APU_READY_POLL_MS;
         }
+        else
+        {
+            /* APU is in reset: the crossbar is down. Drop the mirror so the
+             * write gate stays closed until the APU re-announces
+             * Crossbar-Ready via an interrupt (guide 57239 5.1.3.1). */
+            UsbPd_ApuIf_ClearCrossbarMirror(i);
+        }
     }
     Debug_Printf("[HOF] APU %s: APU mode unknown%s\r\n",
                  ready ? "out of reset" : "in reset",
