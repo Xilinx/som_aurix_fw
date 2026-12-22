@@ -54,9 +54,12 @@ static IfxAsclin_Asc *s_overrideHandle = NULL_PTR;
 
 static IfxAsclin_Asc s_ascHandle;
 
-/* iLLD requires its own TX/RX buffers for the driver internals */
-static uint8 s_illdTxBuf[64];
-static uint8 s_illdRxBuf[64];
+/* iLLD requires its own TX/RX buffers for the driver internals.
+ * Ifx_Fifo_init() puts its header at the start and the data after it, so each
+ * buffer needs FIFO size + sizeof(Ifx_Fifo) + 8 bytes, word aligned. */
+#define XFER_ILLD_FIFO_SIZE  64u
+static IFX_ALIGN(8) uint8 s_illdTxBuf[XFER_ILLD_FIFO_SIZE + sizeof(Ifx_Fifo) + 8u];
+static IFX_ALIGN(8) uint8 s_illdRxBuf[XFER_ILLD_FIFO_SIZE + sizeof(Ifx_Fifo) + 8u];
 
 /* ================================================================== */
 /*  ISRs                                                              */
@@ -106,9 +109,9 @@ void UartXfer_Init(void)
     ascCfg.interrupt.typeOfService = IfxSrc_Tos_cpu0;
 
     ascCfg.txBuffer     = s_illdTxBuf;
-    ascCfg.txBufferSize = sizeof(s_illdTxBuf);
+    ascCfg.txBufferSize = (Ifx_SizeT)XFER_ILLD_FIFO_SIZE;
     ascCfg.rxBuffer     = s_illdRxBuf;
-    ascCfg.rxBufferSize = sizeof(s_illdRxBuf);
+    ascCfg.rxBufferSize = (Ifx_SizeT)XFER_ILLD_FIFO_SIZE;
 
     /* Pin assignment */
 #if defined(TARGET_EVAL_BOARD)

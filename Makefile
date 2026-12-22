@@ -203,6 +203,8 @@ CFLAGS_COMMON := \
 	-std=gnu99                  \
 	-ffunction-sections         \
 	-fdata-sections             \
+	-fno-strict-aliasing        \
+	-fno-strict-overflow        \
 	-Wall                       \
 	-Wextra                     \
 	-Wno-unused-parameter       \
@@ -288,6 +290,10 @@ $(TARGET).elf: $(ALL_OBJS) | $(BIN_DIR)
 	@$(OBJCOPY) -O binary $@ $(TARGET).bin
 	@echo "[CRC] image fingerprint -> $(TARGET).hex"
 	@$(PYTHON) tools/patch_image_crc.py --elf $@ --hex $(TARGET).hex --nm $(NM)
+
+# iLLD's naked trap vector tables get no O2 pragma under __HIGHTEC__; at -O0
+# the frame-pointer prologue shifts every trap vector by 0x20 (wrong handler).
+$(filter %/Cpu/Trap/IfxCpu_Trap.o, $(ILLD_OBJS)): CFLAGS += -fomit-frame-pointer
 
 # C source -> object
 $(OBJ_DIR)/%.o: %.c

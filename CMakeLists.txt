@@ -324,12 +324,19 @@ target_compile_options(${TARGET_NAME} PRIVATE
     -std=gnu99
     -ffunction-sections
     -fdata-sections
+    -fno-strict-aliasing
+    -fno-strict-overflow
     -Wall
     -Wextra
     -Wno-unused-parameter
     $<$<CONFIG:Debug>:-g3 -O0>
     $<$<CONFIG:Release>:-O2>
 )
+
+# iLLD's naked trap vector tables get no O2 pragma under __HIGHTEC__; at -O0
+# the frame-pointer prologue shifts every trap vector by 0x20 (wrong handler).
+set_source_files_properties(${ILLD_ROOT}/Cpu/Trap/IfxCpu_Trap.c
+    PROPERTIES COMPILE_OPTIONS -fomit-frame-pointer)
 
 # Tell CMake to treat .S and .sx files as assembler-with-cpp
 set_source_files_properties(

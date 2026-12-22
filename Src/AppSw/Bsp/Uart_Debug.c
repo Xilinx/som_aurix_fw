@@ -32,10 +32,13 @@
 #define UART_RX_ISR_PRIO    6u    /* ADD */
 #define UART_TX_TIMEOUT_TICKS   IfxStm_getTicksFromMilliseconds(BSP_DEFAULT_TIMER, 20)
 
-/* TX buffer must include Ifx_Fifo header + 8-byte alignment guard. */
+/* TX buffer must include Ifx_Fifo header + 8-byte alignment guard.
+ * Ifx_Fifo_init() builds its header (pointer/word/halfword fields) at the start
+ * of the buffer, so it must be word aligned: a uint8 array is not, and at -O2
+ * the linker packed these to odd addresses -> ALN trap in Debug_Init(). */
 static IfxAsclin_Asc s_ascHandle;
-static uint8         s_txBuf[TX_DATA_SIZE + sizeof(Ifx_Fifo) + 8u];
-static uint8         s_rxBuf[512 + sizeof(Ifx_Fifo) + 8u];    /* ADD */
+static IFX_ALIGN(8) uint8 s_txBuf[TX_DATA_SIZE + sizeof(Ifx_Fifo) + 8u];
+static IFX_ALIGN(8) uint8 s_rxBuf[512 + sizeof(Ifx_Fifo) + 8u];
 
 volatile boolean g_debugMuted = FALSE;
 
