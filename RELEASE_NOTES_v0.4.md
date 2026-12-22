@@ -1,6 +1,6 @@
 # v0.4 COM-HPC AURIX Firmware
 
-**Tag:** `v0.4`  •  **Commit:** `e0e3e0a`  •  **Release date:** 22 Dec 2026  •  **Target:** `v0.4-testing`
+**Tag:** `v0.4`  •  **Commit:** `e0e3e0a`  •  **Release date:** 22 Dec 2026  •  **Target:** `main`
 
 > Format follows the previous [v0.3 release](https://github.com/Xilinx/som_aurix_fw/releases).
 
@@ -10,7 +10,7 @@ v0.4 is an **early PD-Controller enablement** snapshot on top of v0.3. It brings
 the AURIX EC ↔ APU USB-PD hand-off with the interrupt-driven crossbar protocol
 required by the AMD USB Power Delivery I2C Target Programming Guide (57239 Rev 1.00),
 adds USB4/TBT3 mode support, and hardens the PD-to-EC Busy hand-off. The snapshot
-(`e0e3e0a`) is the head of `v0.4-testing`.
+(`e0e3e0a`) is the head of `main`.
 
 A few PD-Controller items from the ongoing hand-off specification discussion remain
 open (0xE5 handling and related refinements). They do not affect the content of this
@@ -49,6 +49,9 @@ snapshot and are scoped for v0.5.
   PD FW `0.2.0x09` on both ports.
 - Crossbar-Ready is set before the OS (confirmed in BIOS setup: Type-3 `50 40 40`,
   Type-5 `0x80`).
+- USB4/TBT3 configuration is included and was validated on the companion PD
+  bring-up (USB4 and DP alternate modes); this SoM cycle covered USB3, DP4 and
+  USB mass-storage.
 
 ## Open Items (scoped to v0.5)
 
@@ -72,3 +75,11 @@ See the [v0.3 notes](https://github.com/Xilinx/som_aurix_fw/releases) for the fu
 | Eval Board, Release | `0xDB86B3D5` | 197421 |
 
 All four build from `e0e3e0a` with the HIGHTEC TriCore GCC 4.9.4 toolchain.
+
+> **Eval Board images exclude the USB-PD stack** (and SysMonitor / ComHpcWdt). The
+> PD-Controller enablement in this release applies to the **System-on-Module** images;
+> the Eval images are provided for non-PD bring-up only.
+
+**Verifying a flashed image:** after flashing, the EC `status` command reports
+`Img CRC`, which must match the value above for that variant (e.g. SoM Debug =
+`0x96693E0B`).
