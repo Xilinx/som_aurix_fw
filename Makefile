@@ -276,12 +276,32 @@ buildinfo:
 # timestamp, decides recompiles).
 $(ALL_OBJS): | buildinfo
 
-.PHONY: all clean size disasm
+.PHONY: all clean size disasm release
 
 all: $(TARGET).elf
 	@echo ""
 	@echo "Build complete: $(TARGET).elf"
 	@$(SIZE) --format=berkeley $<
+
+# -----------------------------------------------------------------------------
+# release — production build with reproducibility guard.
+# Refuses to build unless the tree is clean, the SHA is known, and HEAD is
+# tagged with a tag matching FW_VERSION_SEMVER in Version.h.  Override the
+# strictness only for experiments:  make release ALLOW_DIRTY=1 NO_TAG=1
+# -----------------------------------------------------------------------------
+RELEASE_GUARD_FLAGS :=
+ifeq ($(ALLOW_DIRTY),1)
+	RELEASE_GUARD_FLAGS += --allow-dirty
+endif
+ifeq ($(NO_TAG),1)
+	RELEASE_GUARD_FLAGS += --no-require-tag
+endif
+
+release:
+	@echo "[GUARD] release_guard.py"
+	@$(PYTHON) tools/release_guard.py --repo . \
+		--version-header Src/AppSw/Main/Version.h $(RELEASE_GUARD_FLAGS)
+	@$(MAKE) CONFIG=Release all
 
 $(TARGET).elf: $(ALL_OBJS) | $(BIN_DIR)
 	@echo "[LD]  $@"
@@ -290,6 +310,9 @@ $(TARGET).elf: $(ALL_OBJS) | $(BIN_DIR)
 	@$(OBJCOPY) -O binary $@ $(TARGET).bin
 	@echo "[CRC] image fingerprint -> $(TARGET).hex"
 	@$(PYTHON) tools/patch_image_crc.py --elf $@ --hex $(TARGET).hex --nm $(NM)
+	@echo "[MANIFEST] $(BIN_DIR)/manifest.{json,txt}"
+	@$(PYTHON) tools/gen_manifest.py --elf $@ --hex $(TARGET).hex --nm $(NM) \
+		--version-header Src/AppSw/Main/Version.h --buildinfo $(BUILDINFO_H)
 
 # iLLD's naked trap vector tables get no O2 pragma under __HIGHTEC__; at -O0
 # the frame-pointer prologue shifts every trap vector by 0x20 (wrong handler).
