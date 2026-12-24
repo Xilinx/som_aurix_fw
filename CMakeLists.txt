@@ -382,8 +382,28 @@ add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
         --elf $<TARGET_FILE:${TARGET_NAME}>
         --hex $<TARGET_FILE_DIR:${TARGET_NAME}>/${TARGET_NAME}.hex
         --nm  ${FP_NM}
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_manifest.py
+        --elf $<TARGET_FILE:${TARGET_NAME}>
+        --hex $<TARGET_FILE_DIR:${TARGET_NAME}>/${TARGET_NAME}.hex
+        --nm  ${FP_NM}
+        --version-header ${CMAKE_CURRENT_SOURCE_DIR}/Src/AppSw/Main/Version.h
+        --buildinfo ${BUILDINFO_H}
     COMMAND ${CMAKE_SIZE} --format=berkeley $<TARGET_FILE:${TARGET_NAME}>
-    COMMENT "Generating .hex and .bin, patching image CRC, printing size"
+    COMMENT "Generating .hex and .bin, patching image CRC, writing manifest, printing size"
+)
+
+# =============================================================================
+# release — production build with reproducibility guard (mirror of the Makefile
+# 'release' target).  Fails unless the tree is clean, the SHA is known, and HEAD
+# is tagged with a tag matching FW_VERSION_SEMVER.  Run:  cmake --build . --target release
+# =============================================================================
+add_custom_target(release
+    COMMAND ${PYTHON3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/release_guard.py
+        --repo ${CMAKE_CURRENT_SOURCE_DIR}
+        --version-header ${CMAKE_CURRENT_SOURCE_DIR}/Src/AppSw/Main/Version.h
+    COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target ${TARGET_NAME}
+    COMMENT "Release guard + build"
+    VERBATIM
 )
 
 # =============================================================================

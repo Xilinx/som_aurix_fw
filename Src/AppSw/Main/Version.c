@@ -91,7 +91,8 @@ void Version_PrintFull(void)
 {
     Debug_Printf("  FW:       %s %s%s\r\n",
                  FW_PRODUCT_NAME, FW_VERSION_SEMVER, FW_BOARD_TAG);
-    Debug_Printf("  Build:    %s  (cfg %s)\r\n", FW_GIT_SHA_STR, FW_CFG_HASH);
+    Debug_Printf("  Build:    %s  (cfg %s, %s)\r\n",
+                 FW_GIT_SHA_STR, FW_CFG_HASH, FW_BUILD_PROFILE);
     if (prv_CrcValid())
     {
         Debug_Printf("  Img CRC:  0x%08X\r\n", (unsigned)g_FwImageCrc);
@@ -100,7 +101,10 @@ void Version_PrintFull(void)
     {
         Debug_Printf("  Img CRC:  n/a (image not patched)\r\n");
     }
-    /* Informational only — NOT part of the fingerprint identity. */
-    Debug_Printf("  Source:   branch %s  commit %s\r\n",
-                 FW_GIT_BRANCH, FW_GIT_COMMIT_DATE);
+    /* Informational only — NOT part of the fingerprint identity.
+     * The branch name is deliberately NOT printed: it would be compiled into
+     * the image, making the img CRC depend on which branch was built, so the
+     * same commit + config would no longer give the same bits.  The branch is
+     * recorded host-side in manifest.json instead. */
+    Debug_Printf("  Source:   commit %s\r\n", FW_GIT_COMMIT_DATE);
 }
